@@ -33,10 +33,10 @@ async def make_decision(
     verify_csrf(request)
     actor = require_actor(request)
     request_id = getattr(request.state, "request_id", "")
-    idempotency_key = request.headers.get("Idempotency-Key")
+    idempotency_key = request.headers.get("Idempotency-Key") or request.headers.get("X-Idempotency-Key")
 
     if idempotency_key:
-        cached = await check_idempotency(db, idempotency_key)
+        cached = await check_idempotency(db, idempotency_key, request.url.path, actor)
         if cached:
             return JSONResponse(status_code=cached.response_status, content=json.loads(cached.response_json))
 
@@ -82,10 +82,10 @@ async def apply_patch(
     verify_csrf(request)
     actor = require_actor(request)
     request_id = getattr(request.state, "request_id", "")
-    idempotency_key = request.headers.get("Idempotency-Key")
+    idempotency_key = request.headers.get("Idempotency-Key") or request.headers.get("X-Idempotency-Key")
 
     if idempotency_key:
-        cached = await check_idempotency(db, idempotency_key)
+        cached = await check_idempotency(db, idempotency_key, request.url.path, actor)
         if cached:
             return JSONResponse(status_code=cached.response_status, content=json.loads(cached.response_json))
 

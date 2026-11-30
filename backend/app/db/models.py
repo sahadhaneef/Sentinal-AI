@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -86,6 +87,14 @@ class Incident(Base):
 
 class IncidentRun(Base):
     __tablename__ = "incident_runs"
+    __table_args__ = (
+        Index(
+            "uq_active_run_per_incident",
+            "incident_id",
+            unique=True,
+            sqlite_where=text("finished_at IS NULL"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
     incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id"), nullable=False)
@@ -328,3 +337,35 @@ class IdempotencyRecord(Base):
     response_status: Mapped[int] = mapped_column(Integer, nullable=False)
     response_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(default=_now)
+
+
+# ?? Workflow Jobs (durable dispatcher queue) ??????????????????????????????????
+
+class WorkflowJob(Base):
+    __tablename__ = "workflow_jobs"
+    __table_args__ = (
+        Index("ix_workflow_jobs_status_lease", "status", "lease_expires_at"),
+        Index(
+            "uq_active_job_per_incident",
+            "incident_id",
+            unique=True,
+            sqlite_where=text("status IN ('queued', 'claimed', 'running')"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id"), nullable=False)
+    run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    job_type: Mapped[str] = mapped_column(String, default="automated_pipeline")
+    status: Mapped[str] = mapped_column(String, default="queued")  # queued|claimed|running|completed|failed|cancelled|timed_out
+    actor_id: Mapped[str] = mapped_column(String, default="dispatcher")
+    worker_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    attempt: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(default=_now)
+    updated_at: Mapped[datetime] = mapped_column(default=_now, onupdate=_now)
+    started_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)

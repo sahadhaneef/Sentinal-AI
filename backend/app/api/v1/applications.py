@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.errors import NotFoundError
-from ...core.security import get_current_actor
+from ...core.security import require_actor, verify_csrf
 from ...db.models import Application
 from ...db.session import get_db
 from ...schemas.common import ApiResponse, ApplicationOut, Meta
@@ -49,8 +49,9 @@ async def get_application(app_id: str, request: Request, db: AsyncSession = Depe
 async def start_monitoring(
     app_id: str, request: Request, db: AsyncSession = Depends(get_db)
 ):
+    verify_csrf(request)
+    require_actor(request)
     request_id = getattr(request.state, "request_id", "")
-    get_current_actor(request)
     app = await db.scalar(select(Application).where(Application.id == app_id))
     if not app:
         raise NotFoundError("Application")
@@ -65,8 +66,9 @@ async def start_monitoring(
 async def stop_monitoring(
     app_id: str, request: Request, db: AsyncSession = Depends(get_db)
 ):
+    verify_csrf(request)
+    require_actor(request)
     request_id = getattr(request.state, "request_id", "")
-    get_current_actor(request)
     app = await db.scalar(select(Application).where(Application.id == app_id))
     if not app:
         raise NotFoundError("Application")

@@ -4,11 +4,11 @@ from __future__ import annotations
 import json
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.errors import NotFoundError
-from ...core.security import get_current_actor
+from ...core.security import get_current_actor, require_actor, verify_csrf
 from ...db.models import (
     ApplicationAttempt,
     ApprovalDecision,
@@ -326,7 +326,12 @@ async def list_incidents(
     if sort == "detected_asc":
         q = q.order_by(Incident.detected_at.asc())
     elif sort == "severity_desc":
-        q = q.order_by(Incident.detected_at.desc())  # simplified ? proper sort needs case()
+        severity_rank = case(
+            {"critical": 4, "high": 3, "medium": 2, "low": 1},
+            value=Incident.severity,
+            else_=0,
+        )
+        q = q.order_by(severity_rank.desc(), Incident.detected_at.desc())
     else:
         q = q.order_by(Incident.detected_at.desc())
 
@@ -356,8 +361,9 @@ async def create_incident(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
+    verify_csrf(request)
+    require_actor(request)
     request_id = getattr(request.state, "request_id", "")
-    get_current_actor(request)
     manager = ManagerAgent(db)
     incident, created = await manager.create_or_deduplicate_incident(
         application_id=body.application_id,
@@ -417,9 +423,10 @@ async def get_incident_events(
 async def start_run(
     incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
 ):
+    verify_csrf(request)
+    actor = require_actor(request)
     request_id = getattr(request.state, "request_id", "")
-    actor = get_current_actor(request)
-    idempotency_key = request.headers.get("Idempotency-Key")
+    idempotency_key = request.headers.get("Idempotency-Key") or request.headers.get("X-Idempotency-Key")
     manager = ManagerAgent(db)
     run = await manager.start_run(incident_id, actor, idempotency_key)
     return ApiResponse(
@@ -450,6 +457,8 @@ async def trigger_diagnosis(
     incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
 ):
     """Trigger the diagnosis stage for an incident."""
+    verify_csrf(request)
+    require_actor(request)
     request_id = getattr(request.state, "request_id", "")
     manager = ManagerAgent(db)
     result = await manager.run_diagnosis_stage(incident_id)
@@ -461,6 +470,8 @@ async def trigger_repair(
     incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
 ):
     """Trigger the repair stage for an incident."""
+    verify_csrf(request)
+    require_actor(request)
     request_id = getattr(request.state, "request_id", "")
     manager = ManagerAgent(db)
     result = await manager.run_repair_stage(incident_id)
@@ -472,6 +483,8 @@ async def trigger_testing(
     incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
 ):
     """Trigger the testing stage for an incident."""
+    verify_csrf(request)
+    require_actor(request)
     request_id = getattr(request.state, "request_id", "")
     manager = ManagerAgent(db)
     result = await manager.run_testing_stage(incident_id)
@@ -482,9 +495,10 @@ async def trigger_testing(
 async def run_full_workflow(
     incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
 ):
-    """Run the full automated workflow (diagnose ? repair ? test) for an incident."""
+    """Run the full automated workflow (diagnose -> repair -> test) for an incident."""
+    verify_csrf(request)
+    actor = require_actor(request)
     request_id = getattr(request.state, "request_id", "")
-    actor = get_current_actor(request)
     manager = ManagerAgent(db)
 
     # Start run first
@@ -492,15 +506,31 @@ async def run_full_workflow(
 
     # Run automated stages
     diag_result = await manager.run_diagnosis_stage(incident_id)
-    if diag_result.get("status") in {"manual_review", "error"}:
-        return ApiResponse(data={"stage": "diagnosing", "status": "manual_review"}, meta=Meta(request_id=request_id))
+    if diag_result.get("status") in {"manual_review", "error", "timed_out"}:
+        return ApiResponse(data=diag_result, meta=Meta(request_id=request_id))
 
     repair_result = await manager.run_repair_stage(incident_id)
-    if repair_result.get("status") in {"unresolved", "manual_review", "error"}:
+    if repair_result.get("status") in {"unresolved", "manual_review", "error", "timed_out"}:
         return ApiResponse(data=repair_result, meta=Meta(request_id=request_id))
 
     test_result = await manager.run_testing_stage(incident_id)
     return ApiResponse(data=test_result, meta=Meta(request_id=request_id))
+
+
+@router.post("/incidents/{incident_id}/workflow/cancel", response_model=ApiResponse[dict])
+async def cancel_workflow(
+    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
+):
+    """Cancel an active workflow run and any queued/running dispatcher jobs."""
+    verify_csrf(request)
+    actor = require_actor(request)
+    request_id = getattr(request.state, "request_id", "")
+    from ...workers.dispatcher import get_dispatcher
+    dispatcher = get_dispatcher()
+    await dispatcher.cancel_job(db, incident_id, reason=f"Cancelled by {actor}.")
+    manager = ManagerAgent(db)
+    result = await manager.cancel_run(incident_id, actor_id=actor)
+    return ApiResponse(data=result, meta=Meta(request_id=request_id))
 
 
 @router.get("/incidents/{incident_id}/diagnosis", response_model=ApiResponse[dict])

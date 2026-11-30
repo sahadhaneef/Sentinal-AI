@@ -7,10 +7,10 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...core.security import get_current_actor
+from ...core.security import require_actor, verify_csrf
 from ...db.models import Setting
 from ...db.session import get_db
-from ...schemas.common import ApiResponse, Meta, SafeBackendSettings
+from ...schemas.common import ApiResponse, Meta, SafeBackendSettings, SafeBackendSettingsPatch
 
 router = APIRouter(tags=["settings"])
 
@@ -35,16 +35,18 @@ async def get_settings_endpoint(request: Request, db: AsyncSession = Depends(get
 
 @router.patch("/settings", response_model=ApiResponse[SafeBackendSettings])
 async def update_settings_endpoint(
-    body: SafeBackendSettings,
+    body: SafeBackendSettingsPatch,
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
+    verify_csrf(request)
+    require_actor(request)
     request_id = getattr(request.state, "request_id", "")
-    get_current_actor(request)
-    updates = {
-        "monitoring_interval_seconds": body.monitoring_interval_seconds,
-        "max_candidate_revisions": body.max_candidate_revisions,
-    }
+    updates: dict[str, int] = {}
+    if body.monitoring_interval_seconds is not None:
+        updates["monitoring_interval_seconds"] = body.monitoring_interval_seconds
+    if body.max_candidate_revisions is not None:
+        updates["max_candidate_revisions"] = body.max_candidate_revisions
     for key, value in updates.items():
         row = await db.scalar(select(Setting).where(Setting.key == key))
         if row:

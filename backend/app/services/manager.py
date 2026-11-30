@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..agents.registry import AgentInput, AgentOutput, AgentType, get_registry
@@ -26,7 +28,9 @@ from ..db.models import (
     IncidentRun,
     PatchCandidate,
     ValidationResult,
+    WorkflowJob,
 )
+from .apply import compute_patch_hash, extract_diff_files, split_diff_by_file
 
 if TYPE_CHECKING:
     pass
@@ -35,7 +39,7 @@ logger = get_logger(__name__)
 
 # Canonical run states
 TERMINAL_STATES = {
-    "resolved", "rejected", "manual_review", "unresolved", "error", "reported"
+    "resolved", "rejected", "manual_review", "unresolved", "error", "reported", "cancelled", "timed_out"
 }
 
 ACTIVE_STATES = {
@@ -45,23 +49,40 @@ ACTIVE_STATES = {
 }
 
 VALID_TRANSITIONS: dict[str, set[str]] = {
-    "detected": {"diagnosing", "manual_review", "error"},
-    "diagnosing": {"generating_patch", "manual_review", "error"},
-    "generating_patch": {"validating", "manual_review", "error"},
-    "validating": {"awaiting_approval", "revision_requested", "manual_review", "error"},
-    "revision_requested": {"generating_patch", "unresolved", "error"},
-    "awaiting_approval": {"approved", "rejected", "manual_review", "error"},
-    "approved": {"applying", "error"},
-    "applying": {"verifying", "restoring", "unresolved", "error"},
-    "verifying": {"resolved", "restoring", "error"},
-    "restoring": {"unresolved", "error"},
+    "detected": {"diagnosing", "manual_review", "error", "cancelled", "timed_out"},
+    "diagnosing": {"generating_patch", "manual_review", "error", "cancelled", "timed_out"},
+    "generating_patch": {"validating", "manual_review", "unresolved", "error", "cancelled", "timed_out"},
+    "validating": {"awaiting_approval", "revision_requested", "manual_review", "unresolved", "error", "cancelled", "timed_out"},
+    "revision_requested": {"generating_patch", "unresolved", "manual_review", "error", "cancelled", "timed_out"},
+    "awaiting_approval": {"approved", "rejected", "manual_review", "error", "cancelled"},
+    "approved": {"applying", "error", "cancelled"},
+    "applying": {"verifying", "restoring", "unresolved", "manual_review", "error", "cancelled"},
+    "verifying": {"resolved", "restoring", "unresolved", "manual_review", "error", "cancelled"},
+    "restoring": {"unresolved", "manual_review", "error"},
     "resolved": {"reported"},
     "rejected": {"reported"},
     "unresolved": {"reported"},
     "manual_review": {"reported"},
     "error": {"reported"},
+    "cancelled": {"reported"},
+    "timed_out": {"reported"},
     "reported": set(),
 }
+
+
+def _is_safe_relative_path(path: str) -> bool:
+    """Check that a workspace-relative path cannot escape the repository root."""
+    if not path or not isinstance(path, str):
+        return False
+    stripped = path.strip()
+    if not stripped or stripped in (".", ".."):
+        return False
+    p = Path(stripped)
+    if p.is_absolute() or stripped.startswith("/") or stripped.startswith("\\"):
+        return False
+    if ".." in p.parts:
+        return False
+    return True
 
 
 class ManagerAgent:
@@ -118,23 +139,35 @@ class ManagerAgent:
             actor_id="monitoring",
             payload={"message": "Incident detected and deduplicated.", "fingerprint": fingerprint},
         )
-        await self.session.commit()
+        try:
+            await self.session.commit()
+        except IntegrityError:
+            await self.session.rollback()
+            existing = await self.session.scalar(
+                select(Incident).where(Incident.fingerprint == fingerprint)
+            )
+            if existing:
+                logger.info("Concurrent duplicate incident resolved via constraint", extra={"fingerprint": fingerprint, "id": existing.id})
+                return existing, False
+            raise
         logger.info("Incident created", extra={"id": incident.id})
         return incident, True
 
     async def start_run(self, incident_id: str, actor_id: str, idempotency_key: str | None = None) -> IncidentRun:
-        """Start a new workflow run. Prevents duplicate active runs."""
+        """Start a new workflow run. Prevents duplicate active runs atomically."""
         from sqlalchemy import select
 
         incident = await self._get_incident(incident_id)
 
         # Check for active run
-        if incident.active_run_id:
-            existing_run = await self.session.scalar(
-                select(IncidentRun).where(IncidentRun.id == incident.active_run_id)
+        existing_active = await self.session.scalar(
+            select(IncidentRun).where(
+                IncidentRun.incident_id == incident_id,
+                IncidentRun.finished_at.is_(None),
             )
-            if existing_run and existing_run.state not in TERMINAL_STATES:
-                raise ConflictError(f"An active run {incident.active_run_id} already exists for this incident.")
+        )
+        if existing_active and existing_active.state not in TERMINAL_STATES:
+            raise ConflictError(f"An active run {existing_active.id} already exists for this incident.")
 
         # Determine attempt number
         all_runs = (await self.session.scalars(
@@ -148,7 +181,11 @@ class ManagerAgent:
             attempt=attempt,
         )
         self.session.add(run)
-        await self.session.flush()
+        try:
+            await self.session.flush()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise ConflictError("An active run already exists for this incident.") from exc
 
         incident.active_run_id = run.id
         incident.status = "detected"
@@ -162,8 +199,46 @@ class ManagerAgent:
             actor_id=actor_id,
             payload={"attempt": attempt},
         )
-        await self.session.commit()
+        try:
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise ConflictError("An active run already exists for this incident.") from exc
         return run
+
+    async def cancel_run(self, incident_id: str, actor_id: str = "human", reason: str = "Cancelled by user.") -> dict[str, Any]:
+        """Cancel an active workflow run and any queued/running jobs for the incident."""
+        from sqlalchemy import update
+
+        incident, run = await self._get_incident_and_run(incident_id)
+        if run.state in TERMINAL_STATES:
+            raise ConflictError(f"Cannot cancel run in terminal state '{run.state}'.")
+
+        run.last_error = reason
+        await self._transition(
+            incident,
+            run,
+            "cancelled",
+            actor_id=actor_id,
+            payload={"reason": reason},
+        )
+
+        # Mark any active WorkflowJobs as cancelled
+        await self.session.execute(
+            update(WorkflowJob)
+            .where(
+                WorkflowJob.incident_id == incident_id,
+                WorkflowJob.status.in_(["queued", "claimed", "running"]),
+            )
+            .values(
+                cancel_requested=True,
+                status="cancelled",
+                last_error=reason,
+                finished_at=datetime.now(UTC),
+            )
+        )
+        await self.session.commit()
+        return {"incident_id": incident_id, "run_id": run.id, "status": "cancelled", "reason": reason}
 
     # ?? State Machine ?????????????????????????????????????????????????????????
 
@@ -281,17 +356,19 @@ class ManagerAgent:
 
         duration_ms = int((datetime.now(UTC) - start).total_seconds() * 1000)
 
-        if not output.success:
+        if not output.success or not isinstance(output.data, dict):
+            err_msg = output.error or "Diagnosis Agent returned invalid output."
+            run.last_error = err_msg
             await self._record_execution(
                 run, "diagnosis", "error", incident.repository_revision,
-                error_json=json.dumps({"error": output.error}), duration_ms=duration_ms
+                error_json=json.dumps({"error": err_msg}), duration_ms=duration_ms
             )
             await self._transition(
                 incident, run, "manual_review",
-                payload={"reason": f"Diagnosis agent error: {output.error}"}
+                payload={"reason": f"Diagnosis agent error: {err_msg}"}
             )
             await self.session.commit()
-            return {"stage": "diagnosing", "status": "manual_review", "error": output.error}
+            return {"stage": "diagnosing", "status": "manual_review", "error": err_msg}
 
         data = output.data
         diagnosis_status = data.get("status", "completed")
@@ -299,29 +376,76 @@ class ManagerAgent:
             diagnosis_status = "manual_review"
 
         # Schema normalization for Sahad's module (supports hypothesis or root_cause)
-        hypothesis = data.get("hypothesis") or data.get("root_cause", "")
-        suggested_dir = data.get("suggested_direction") or data.get("suggested_fix", "")
-        evidence_list = data.get("evidence") or data.get("affected_files", [])
+        hypothesis = str(data.get("hypothesis") or data.get("root_cause") or "").strip()
+        suggested_dir = str(data.get("suggested_direction") or data.get("suggested_fix") or "").strip()
+        confidence_label = str(data.get("confidence_label", "low")).lower()
+        if confidence_label not in ("low", "medium", "high"):
+            confidence_label = "low"
+        uncertainty = str(data.get("uncertainty", "")).strip()
+        raw_evidence = data.get("evidence") if "evidence" in data else data.get("affected_files", [])
 
-        normalized_evidence = []
-        for e in evidence_list:
+        normalized_evidence: list[dict[str, Any]] = []
+        validation_errors: list[str] = []
+
+        if not isinstance(raw_evidence, list):
+            validation_errors.append("Diagnosis evidence must be a list.")
+            raw_evidence = []
+
+        for idx, e in enumerate(raw_evidence):
+            if not isinstance(e, dict):
+                validation_errors.append(f"Evidence item {idx} is not an object.")
+                continue
+            file_path = str(e.get("file_path", "")).strip()
+            if not _is_safe_relative_path(file_path):
+                validation_errors.append(f"Unsafe or missing evidence file_path '{file_path}'.")
+                continue
+            try:
+                start_line = int(e.get("start_line", 1))
+                end_line = int(e.get("end_line", start_line))
+            except (TypeError, ValueError):
+                validation_errors.append(f"Invalid line numbers in evidence item {idx}.")
+                continue
+            if start_line < 1 or end_line < start_line:
+                validation_errors.append(f"Invalid line range {start_line}..{end_line} in '{file_path}'.")
+                continue
+
+            ev_rev = str(e.get("repository_revision") or incident.repository_revision).strip()
+            if ev_rev != incident.repository_revision:
+                validation_errors.append(
+                    f"Evidence revision '{ev_rev}' does not match incident revision '{incident.repository_revision}'."
+                )
+                continue
+
+            excerpt = str(e.get("excerpt") or "").strip() or f"Code evidence in {file_path}:{start_line}"
             normalized_evidence.append({
-                "file_path": e.get("file_path", ""),
-                "symbol": e.get("symbol", ""),
-                "start_line": int(e.get("start_line", 1)),
-                "end_line": int(e.get("end_line", 1)),
-                "repository_revision": e.get("repository_revision", incident.repository_revision),
-                "artifact_id": e.get("artifact_id", f"art_code_{incident_id}"),
-                "excerpt": e.get("excerpt", f"Code evidence in {e.get('file_path', '')}"),
+                "file_path": file_path,
+                "symbol": str(e.get("symbol", "")),
+                "start_line": start_line,
+                "end_line": end_line,
+                "repository_revision": ev_rev,
+                "artifact_id": str(e.get("artifact_id") or f"art_code_{incident_id}_{idx}"),
+                "excerpt": excerpt,
             })
+
+        if diagnosis_status == "completed":
+            if not hypothesis:
+                validation_errors.append("Completed diagnosis missing hypothesis/root_cause.")
+            if not normalized_evidence:
+                validation_errors.append("Completed diagnosis has no valid revision-matched code evidence.")
+
+        if validation_errors:
+            diagnosis_status = "manual_review"
+            reason = "; ".join(validation_errors)
+            uncertainty = f"{uncertainty} Validation gate: {reason}".strip()
+            run.last_error = reason
 
         # Persist diagnosis
         diag = Diagnosis(
             incident_id=incident_id,
             run_id=run.id,
             hypothesis=hypothesis,
-            confidence_label=data.get("confidence_label", "low"),
-            uncertainty=data.get("uncertainty", ""),
+            confidence_label=confidence_label,
+            uncertainty=uncertainty,
             suggested_direction=suggested_dir,
             evidence_json=json.dumps(normalized_evidence),
             status=diagnosis_status,
@@ -329,13 +453,18 @@ class ManagerAgent:
         self.session.add(diag)
 
         await self._record_execution(
-            run, "diagnosis", "completed", incident.repository_revision, duration_ms=duration_ms
+            run,
+            "diagnosis",
+            "error" if validation_errors else "completed",
+            incident.repository_revision,
+            error_json=json.dumps({"errors": validation_errors}) if validation_errors else None,
+            duration_ms=duration_ms,
         )
 
         if diagnosis_status == "manual_review":
             await self._transition(
                 incident, run, "manual_review",
-                payload={"reason": "No supported evidence found or uncertainty too high."}
+                payload={"reason": "; ".join(validation_errors) if validation_errors else "No supported evidence found or uncertainty too high."}
             )
         else:
             await self._transition(
@@ -344,10 +473,12 @@ class ManagerAgent:
             )
 
         await self.session.commit()
-        return {"stage": "diagnosing", "status": diagnosis_status, "data": data}
+        return {"stage": "diagnosing", "status": diagnosis_status, "data": data, "validation_errors": validation_errors}
 
     async def run_repair_stage(self, incident_id: str) -> dict[str, Any]:
-        """Stage 2: Run the Repair Agent to generate a patch candidate."""
+        """Stage 2: Run the Repair Agent with timeout, hash verification, and diff validation."""
+        import asyncio
+
         from sqlalchemy import select
 
         incident, run = await self._get_incident_and_run(incident_id)
@@ -367,33 +498,142 @@ class ManagerAgent:
             await self.session.commit()
             return {"stage": "generating_patch", "status": "unresolved", "reason": "Max retries reached."}
 
+        latest_diag = await self.session.scalar(
+            select(Diagnosis).where(Diagnosis.incident_id == incident_id).order_by(Diagnosis.created_at.desc())
+        )
+        diag_context: dict[str, Any] = {}
+        if latest_diag:
+            diag_context = {
+                "hypothesis": latest_diag.hypothesis,
+                "suggested_direction": latest_diag.suggested_direction,
+                "evidence": json.loads(latest_diag.evidence_json),
+            }
+
         start = datetime.now(UTC)
         inp = AgentInput(
             incident_id=incident_id,
             run_id=run.id,
             repository_revision=incident.repository_revision,
+            extra={
+                "error_type": incident.error_type,
+                "error_message": incident.message,
+                "diagnosis": diag_context,
+                "attempt": len(all_candidates) + 1,
+            },
         )
-        output: AgentOutput = await self.registry.dispatch(AgentType.REPAIR, inp)
+        agent = self.registry.get(AgentType.REPAIR)
+        timed_out = False
+        try:
+            output: AgentOutput = await asyncio.wait_for(
+                agent.execute(inp),
+                timeout=float(agent.timeout_seconds),
+            )
+        except TimeoutError:
+            timed_out = True
+            output = AgentOutput(
+                success=False,
+                error=f"Repair Agent timed out after {agent.timeout_seconds} seconds.",
+            )
+        except Exception as exc:
+            output = AgentOutput(success=False, error=str(exc))
+
         duration_ms = int((datetime.now(UTC) - start).total_seconds() * 1000)
 
-        if not output.success:
-            await self._record_execution(run, "repair", "error", incident.repository_revision,
-                                         error_json=json.dumps({"error": output.error}), duration_ms=duration_ms)
-            await self._transition(incident, run, "manual_review",
-                                   payload={"reason": f"Repair agent error: {output.error}"})
+        if not output.success or not isinstance(output.data, dict):
+            err_msg = output.error or "Repair Agent returned invalid output."
+            run.last_error = err_msg
+            await self._record_execution(
+                run, "repair", "error", incident.repository_revision,
+                error_json=json.dumps({"error": err_msg, "timed_out": timed_out}), duration_ms=duration_ms
+            )
+            await self._transition(
+                incident, run, "timed_out" if timed_out else "manual_review",
+                payload={"reason": f"Repair agent error: {err_msg}"}
+            )
             await self.session.commit()
-            return {"stage": "generating_patch", "status": "manual_review", "error": output.error}
+            return {"stage": "generating_patch", "status": "timed_out" if timed_out else "manual_review", "error": err_msg}
 
         data = output.data
+        validation_errors: list[str] = []
+
+        diff_text = data.get("diff", "")
+        if not isinstance(diff_text, str) or not diff_text.strip():
+            validation_errors.append("Repair Agent returned an empty diff.")
+        else:
+            has_hunk = any(line.startswith("@@ ") for line in diff_text.splitlines())
+            has_change = any(
+                (line.startswith("+") and not line.startswith("+++"))
+                or (line.startswith("-") and not line.startswith("---"))
+                for line in diff_text.splitlines()
+            )
+            if not has_hunk or not has_change:
+                validation_errors.append("Repair Agent returned a malformed unified diff (missing hunks or changes).")
+
+        base_revision = str(data.get("base_revision") or "").strip()
+        if not base_revision:
+            validation_errors.append("Repair Agent omitted base_revision.")
+        elif base_revision != incident.repository_revision:
+            validation_errors.append(
+                f"Repair base_revision '{base_revision}' does not match incident revision '{incident.repository_revision}'."
+            )
+
+        changed_files = data.get("changed_files")
+        if not isinstance(changed_files, list) or not changed_files:
+            validation_errors.append("Repair Agent must return a non-empty changed_files list.")
+            changed_files = []
+        else:
+            for cf in changed_files:
+                if not _is_safe_relative_path(cf):
+                    validation_errors.append(f"Unsafe or invalid changed_file path '{cf}'.")
+
+        computed_hash = compute_patch_hash(diff_text) if isinstance(diff_text, str) and diff_text.strip() else ""
+        supplied_hash = str(data.get("patch_hash") or "").strip()
+        if supplied_hash and computed_hash:
+            import hashlib
+            raw_hash = "sha256:" + hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+            if supplied_hash != computed_hash and supplied_hash != raw_hash:
+                validation_errors.append(
+                    f"Supplied patch_hash '{supplied_hash}' does not match computed hash '{computed_hash}'."
+                )
+
+        if isinstance(diff_text, str) and diff_text.strip() and not validation_errors:
+            diff_files = extract_diff_files(diff_text)
+            for df in diff_files:
+                if not _is_safe_relative_path(df):
+                    validation_errors.append(f"Unsafe path '{df}' found in diff headers.")
+            if diff_files and set(diff_files) != set(changed_files):
+                validation_errors.append(
+                    f"Diff file headers {diff_files} do not match changed_files {changed_files}."
+                )
+            sections = split_diff_by_file(diff_text)
+            for cf in changed_files:
+                if cf not in sections and "__single__" not in sections:
+                    validation_errors.append(f"Missing diff hunks for changed file '{cf}'.")
+
+        if validation_errors:
+            err_summary = "; ".join(validation_errors)
+            run.last_error = err_summary
+            await self._record_execution(
+                run, "repair", "error", incident.repository_revision,
+                error_json=json.dumps({"errors": validation_errors}), duration_ms=duration_ms
+            )
+            await self._transition(
+                incident, run, "manual_review",
+                payload={"reason": f"Repair validation failed: {err_summary}"}
+            )
+            await self.session.commit()
+            return {"stage": "generating_patch", "status": "manual_review", "error": err_summary}
+
         version = len(all_candidates) + 1
 
         # Create artifact for the diff
         diff_artifact = Artifact(
             kind="diff",
             storage_key=f"diff_{incident_id}_v{version}",
-            sha256="",
+            sha256=computed_hash,
             content_type="text/plain",
-            content=data.get("diff", ""),
+            size_bytes=len(diff_text.encode("utf-8")),
+            content=diff_text,
         )
         self.session.add(diff_artifact)
         await self.session.flush()
@@ -402,12 +642,12 @@ class ManagerAgent:
             incident_id=incident_id,
             run_id=run.id,
             version=version,
-            base_revision=data.get("base_revision", incident.repository_revision),
-            patch_hash=data.get("patch_hash", "sha256:unknown"),
+            base_revision=base_revision,
+            patch_hash=computed_hash,
             diff_artifact_id=diff_artifact.id,
-            diff_content=data.get("diff", ""),
-            changed_files_json=json.dumps(data.get("changed_files", [])),
-            rationale=data.get("rationale", ""),
+            diff_content=diff_text,
+            changed_files_json=json.dumps(changed_files),
+            rationale=str(data.get("rationale", "")),
             status="proposed",
         )
         self.session.add(candidate)
@@ -416,15 +656,19 @@ class ManagerAgent:
         await self._record_execution(run, "repair", "completed", incident.repository_revision,
                                      output_artifact_id=diff_artifact.id, duration_ms=duration_ms)
         await self._transition(incident, run, "validating",
-                               payload={"candidate_id": candidate.id, "version": version})
+                               payload={"candidate_id": candidate.id, "version": version, "patch_hash": computed_hash})
         await self.session.commit()
         return {"stage": "generating_patch", "status": "validating", "candidate_id": candidate.id}
 
     async def run_testing_stage(self, incident_id: str) -> dict[str, Any]:
-        """Stage 3: Run the Testing Agent on the latest candidate."""
+        """Stage 3: Run the Testing Agent with strict schema, check, and exit-code validation."""
+        import asyncio
+
         from sqlalchemy import select
 
         incident, run = await self._get_incident_and_run(incident_id)
+        if run.state != "validating":
+            await self._transition(incident, run, "validating")
 
         # Get latest candidate
         candidates = (await self.session.scalars(
@@ -446,24 +690,119 @@ class ManagerAgent:
             incident_id=incident_id,
             run_id=run.id,
             repository_revision=incident.repository_revision,
-            extra={"candidate_id": candidate.id, "patch_hash": candidate.patch_hash},
+            extra={
+                "candidate_id": candidate.id,
+                "patch_hash": candidate.patch_hash,
+                "base_revision": candidate.base_revision,
+                "diff": candidate.diff_content,
+                "changed_files": json.loads(candidate.changed_files_json),
+            },
         )
-        output: AgentOutput = await self.registry.dispatch(AgentType.TESTING, inp)
+        agent = self.registry.get(AgentType.TESTING)
+        timed_out = False
+        try:
+            output: AgentOutput = await asyncio.wait_for(
+                agent.execute(inp),
+                timeout=float(agent.timeout_seconds),
+            )
+        except TimeoutError:
+            timed_out = True
+            output = AgentOutput(
+                success=False,
+                error=f"Testing Agent timed out after {agent.timeout_seconds} seconds.",
+                data={"status": "timeout", "checks": []},
+            )
+        except Exception as exc:
+            output = AgentOutput(
+                success=False,
+                error=str(exc),
+                data={"status": "error", "checks": []},
+            )
+
         duration_ms = int((datetime.now(UTC) - start).total_seconds() * 1000)
 
-        data = output.data
-        test_status = data.get("status", "failed")
-        checks = data.get("checks", [])
-        all_passed = test_status == "passed" and all(c.get("status") == "passed" for c in checks)
+        data = output.data if isinstance(output.data, dict) else {}
+        validation_errors: list[str] = []
+
+        if not output.success:
+            validation_errors.append(output.error or "Testing Agent reported execution failure.")
+
+        returned_cid = data.get("candidate_id")
+        if returned_cid is not None and returned_cid != candidate.id:
+            validation_errors.append(f"Testing candidate_id '{returned_cid}' does not match '{candidate.id}'.")
+
+        returned_hash = data.get("patch_hash")
+        if returned_hash is not None and returned_hash != candidate.patch_hash:
+            validation_errors.append(f"Testing patch_hash '{returned_hash}' does not match '{candidate.patch_hash}'.")
+
+        returned_rev = data.get("base_revision")
+        if returned_rev is not None and returned_rev != candidate.base_revision:
+            validation_errors.append(f"Testing base_revision '{returned_rev}' does not match '{candidate.base_revision}'.")
+
+        test_status = str(data.get("status") or ("timeout" if timed_out else "error"))
+        if test_status not in ("passed", "failed", "error", "timeout"):
+            validation_errors.append(f"Invalid testing status '{test_status}'.")
+            test_status = "error"
+
+        raw_checks = data.get("checks")
+        checks: list[dict[str, Any]] = []
+        if not isinstance(raw_checks, list) or len(raw_checks) == 0:
+            validation_errors.append("Testing Agent returned empty or missing checks list; cannot accept pass.")
+        else:
+            for idx, c in enumerate(raw_checks):
+                if not isinstance(c, dict):
+                    validation_errors.append(f"Check {idx} is not an object.")
+                    continue
+                c_name = str(c.get("name") or "").strip()
+                c_status = str(c.get("status") or "").strip()
+                c_exit = c.get("exit_code")
+                c_evidence = str(c.get("evidence") or "").strip()
+                c_art_id = str(c.get("evidence_artifact_id") or "").strip()
+                try:
+                    c_dur = int(c.get("duration_ms", 0))
+                except (TypeError, ValueError):
+                    c_dur = -1
+
+                if not c_name:
+                    validation_errors.append(f"Check {idx} missing name.")
+                if c_status not in ("passed", "failed", "error", "timeout", "skipped"):
+                    validation_errors.append(f"Check '{c_name or idx}' has invalid status '{c_status}'.")
+                if c_dur < 0:
+                    validation_errors.append(f"Check '{c_name or idx}' has invalid duration_ms.")
+                if not c_evidence and not c_art_id:
+                    validation_errors.append(f"Check '{c_name or idx}' missing test evidence.")
+                if c_status == "passed" and c_exit != 0:
+                    validation_errors.append(
+                        f"Check '{c_name or idx}' reported passed but exit_code is {c_exit!r} (expected 0)."
+                    )
+                checks.append({
+                    "name": c_name or f"check_{idx}",
+                    "status": c_status or "error",
+                    "exit_code": c_exit,
+                    "duration_ms": max(0, c_dur),
+                    "evidence_artifact_id": c_art_id or f"test_ev_{candidate.id}_{idx}",
+                    "evidence": c_evidence,
+                })
+
+        if validation_errors and test_status == "passed":
+            test_status = "timeout" if timed_out else "error"
+
+        all_passed = (
+            output.success
+            and not validation_errors
+            and test_status == "passed"
+            and len(checks) > 0
+            and all(c["status"] == "passed" and c["exit_code"] == 0 and bool(c["evidence"]) for c in checks)
+        )
 
         # Persist validation result
         validation = ValidationResult(
             candidate_id=candidate.id,
             patch_hash=candidate.patch_hash,
-            status=test_status,
+            status="passed" if all_passed else test_status,
             checks_json=json.dumps(checks),
-            environment_id=data.get("environment_id", f"sandbox_{candidate.id}"),
-            duration_ms=data.get("duration_ms", duration_ms),
+            environment_id=str(data.get("environment_id") or f"sandbox_{candidate.id}"),
+            duration_ms=int(data.get("duration_ms", duration_ms) or duration_ms),
         )
         self.session.add(validation)
 
@@ -475,27 +814,34 @@ class ManagerAgent:
                                    payload={"candidate_id": candidate.id, "test_status": "passed"})
         else:
             candidate.status = "failed"
+            err_payload = {"status": test_status, "errors": validation_errors}
+            run.last_error = "; ".join(validation_errors) if validation_errors else f"Testing failed: {test_status}"
             await self._record_execution(run, "testing", "error", incident.repository_revision,
-                                         error_json=json.dumps({"status": test_status}), duration_ms=duration_ms)
-            # Check retry limit
-            from ..core.config import get_settings
-            settings = get_settings()
-            existing_versions = (await self.session.scalars(
-                select(PatchCandidate).where(PatchCandidate.incident_id == incident_id)
-            )).all()
-            if len(existing_versions) < settings.max_candidate_revisions:
-                await self._transition(incident, run, "revision_requested",
-                                       payload={"reason": f"Testing failed: {test_status}", "attempt": len(existing_versions)})
+                                         error_json=json.dumps(err_payload), duration_ms=duration_ms)
+            if timed_out:
+                await self._transition(incident, run, "timed_out",
+                                       payload={"reason": output.error or "Testing timed out."})
             else:
-                await self._transition(incident, run, "unresolved",
-                                       payload={"reason": "Max candidate revisions reached; testing still failing."})
+                # Check retry limit
+                from ..core.config import get_settings
+                settings = get_settings()
+                existing_versions = (await self.session.scalars(
+                    select(PatchCandidate).where(PatchCandidate.incident_id == incident_id)
+                )).all()
+                if len(existing_versions) < settings.max_candidate_revisions:
+                    await self._transition(incident, run, "revision_requested",
+                                           payload={"reason": run.last_error, "attempt": len(existing_versions)})
+                else:
+                    await self._transition(incident, run, "unresolved",
+                                           payload={"reason": "Max candidate revisions reached; testing still failing."})
 
         await self.session.commit()
         return {
             "stage": "validating",
-            "status": test_status,
+            "status": "passed" if all_passed else test_status,
             "all_passed": all_passed,
             "candidate_id": candidate.id,
+            "validation_errors": validation_errors,
         }
 
     async def run_reporting_stage(self, incident_id: str, outcome: str, actor_id: str = "manager") -> dict[str, Any]:
@@ -610,7 +956,7 @@ class ManagerAgent:
             raise CandidateStaleError()
 
         if decision == "approve":
-            # Verify tests passed ? never approve failed tests
+            # Verify tests passed – never approve failed or empty tests
             latest_validation = await self.session.scalar(
                 select(ValidationResult)
                 .where(ValidationResult.candidate_id == candidate_id)
@@ -619,10 +965,25 @@ class ManagerAgent:
             if not latest_validation or latest_validation.status != "passed":
                 raise TestsNotPassedError()
 
-            # Verify all individual checks passed
+            # Verify all individual checks passed with exit_code == 0
             checks = json.loads(latest_validation.checks_json)
-            if not all(c.get("status") == "passed" for c in checks):
+            if not checks or not all(
+                c.get("status") == "passed" and c.get("exit_code") == 0
+                for c in checks
+            ):
                 raise TestsNotPassedError()
+
+        # Atomic optimistic concurrency guard to prevent concurrent approval races
+        from sqlalchemy import update
+        target_status = "approved" if decision == "approve" else "rejected"
+        claim_res = await self.session.execute(
+            update(Incident)
+            .where(Incident.id == incident_id, Incident.status == "awaiting_approval")
+            .values(status=target_status, current_stage=target_status)
+        )
+        if claim_res.rowcount != 1:
+            await self.session.rollback()
+            raise ConflictError("Approval decision already processed or incident state changed concurrently.")
 
         from ..db.models import ApprovalDecision
         decision_record = ApprovalDecision(
@@ -683,10 +1044,11 @@ class ManagerAgent:
         patch_hash: str,
         base_revision: str,
     ) -> dict[str, Any]:
-        """Controlled local application ? enforces all safety invariants."""
-        from sqlalchemy import select
+        """Controlled local application – enforces all safety invariants and concurrency locks."""
+        from sqlalchemy import select, update
 
         from ..core.errors import ApprovalRequiredError, CandidateStaleError, TestsNotPassedError
+        from ..db.models import Application, ApprovalDecision
         from ..services.apply import PatchApplicationService
 
         incident, run = await self._get_incident_and_run(incident_id)
@@ -711,8 +1073,14 @@ class ManagerAgent:
         if candidate.status not in ("approved",):
             raise ApprovalRequiredError()
 
+        # Re-verify application repository revision hasn't drifted since approval
+        app = await self.session.scalar(select(Application).where(Application.id == incident.application_id))
+        if app and app.repository_revision != base_revision:
+            candidate.status = "stale"
+            await self.session.commit()
+            raise CandidateStaleError()
+
         # Verify approval decision exists
-        from ..db.models import ApprovalDecision
         approval = await self.session.scalar(
             select(ApprovalDecision).where(
                 ApprovalDecision.incident_id == incident_id,
@@ -734,6 +1102,16 @@ class ManagerAgent:
         if not latest_validation or latest_validation.status != "passed":
             raise TestsNotPassedError()
 
+        # Atomic optimistic lock to prevent concurrent patch application races
+        claim_res = await self.session.execute(
+            update(Incident)
+            .where(Incident.id == incident_id, Incident.status == "approved")
+            .values(status="applying", current_stage="applying")
+        )
+        if claim_res.rowcount != 1:
+            await self.session.rollback()
+            raise ConflictError("Patch application already in progress or incident state changed.")
+
         await self._transition(incident, run, "applying",
                                payload={"candidate_id": candidate_id})
 
@@ -750,18 +1128,44 @@ class ManagerAgent:
             select(ApplicationAttempt).where(ApplicationAttempt.id == attempt_id)
         )
 
+        # Record verifying transition accurately
+        await self._transition(incident, run, "verifying",
+                               payload={"attempt_id": attempt_id})
+
         if attempt_data["status"] == "resolved":
             candidate.status = "applied"
             await self._transition(incident, run, "resolved",
-                                   payload={"after_revision": attempt.after_revision})
+                                   payload={"after_revision": attempt.after_revision if attempt else None})
             await self.session.commit()
             await self.run_reporting_stage(incident_id, "resolved")
         else:
             candidate.status = "failed"
-            await self._transition(incident, run, "unresolved",
-                                   payload={"reason": f"Verification failed; snapshot restored. {attempt_data.get('error', '')}"})
-            await self.session.commit()
-            await self.run_reporting_stage(incident_id, "unresolved")
+            restore_status = attempt_data.get("restore_status", "manual_action")
+            await self._transition(
+                incident,
+                run,
+                "restoring",
+                payload={"restore_status": restore_status, "error": attempt_data.get("error", "")},
+            )
+            if restore_status == "restored":
+                await self._transition(
+                    incident,
+                    run,
+                    "unresolved",
+                    payload={"reason": f"Verification failed; snapshot restored. {attempt_data.get('error', '')}"},
+                )
+                await self.session.commit()
+                await self.run_reporting_stage(incident_id, "unresolved")
+            else:
+                run.last_error = f"Rollback failed (restore_status={restore_status}): {attempt_data.get('error', '')}"
+                await self._transition(
+                    incident,
+                    run,
+                    "manual_review",
+                    payload={"reason": run.last_error, "restore_status": restore_status},
+                )
+                await self.session.commit()
+                await self.run_reporting_stage(incident_id, "manual_review")
 
         return attempt_data
 
@@ -806,10 +1210,13 @@ class ManagerAgent:
                 res = await self.run_testing_stage(inc.id)
                 resumed.append({"incident_id": inc.id, "action": "tested", "result": res})
             elif run.state == "awaiting_approval":
-                # Preserved safely ? wait for human decision
+                # Preserved safely – wait for human decision
                 resumed.append({"incident_id": inc.id, "action": "preserved_awaiting_approval"})
-            elif run.state in ("applying", "verifying"):
-                # System crashed during apply/verify ? safely mark unresolved with audit event
+            elif run.state == "approved":
+                # Preserved safely – wait for human/operator apply
+                resumed.append({"incident_id": inc.id, "action": "preserved_approved"})
+            elif run.state in ("applying", "verifying", "restoring"):
+                # System crashed during apply/verify/restore – safely mark unresolved with audit event
                 await self._transition(
                     inc, run, "unresolved",
                     payload={"reason": "Interrupted during patch application/verification; marked unresolved for safety."}

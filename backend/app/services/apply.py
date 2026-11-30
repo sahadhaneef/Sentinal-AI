@@ -40,6 +40,65 @@ def compute_patch_hash(diff_content: str) -> str:
     return "sha256:" + hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def extract_diff_files(diff_text: str) -> list[str]:
+    """Extract target file paths from unified diff headers."""
+    files: list[str] = []
+    for line in diff_text.replace("\r\n", "\n").splitlines():
+        if line.startswith("+++ "):
+            raw = line[4:].split("\t", 1)[0].strip()
+            if raw == "/dev/null":
+                continue
+            if raw.startswith("b/"):
+                raw = raw[2:]
+            if raw and raw not in files:
+                files.append(raw)
+        elif line.startswith("--- ") and not line.startswith("--- /dev/null"):
+            raw = line[4:].split("\t", 1)[0].strip()
+            if raw.startswith("a/"):
+                raw = raw[2:]
+            if raw and raw not in files:
+                files.append(raw)
+    return files
+
+
+def split_diff_by_file(diff_text: str) -> dict[str, str]:
+    """Split a unified diff into per-file diff sections keyed by relative path."""
+    lines = diff_text.replace("\r\n", "\n").splitlines()
+    sections: dict[str, list[str]] = {}
+    current_file: str | None = None
+    pending_header: list[str] = []
+
+    for line in lines:
+        if line.startswith("diff --git "):
+            pending_header = [line]
+            current_file = None
+        elif line.startswith("--- "):
+            pending_header.append(line)
+        elif line.startswith("+++ "):
+            pending_header.append(line)
+            raw = line[4:].split("\t", 1)[0].strip()
+            if raw == "/dev/null":
+                # Deletion: fall back to --- a/... path
+                for h in pending_header:
+                    if h.startswith("--- "):
+                        alt = h[4:].split("\t", 1)[0].strip()
+                        raw = alt[2:] if alt.startswith("a/") else alt
+                        break
+            elif raw.startswith("b/"):
+                raw = raw[2:]
+            current_file = raw
+            sections.setdefault(current_file, []).extend(pending_header)
+            pending_header = []
+        elif current_file is not None:
+            sections[current_file].append(line)
+        else:
+            pending_header.append(line)
+
+    if not sections and diff_text.strip():
+        return {"__single__": diff_text}
+    return {k: "\n".join(v) + "\n" for k, v in sections.items()}
+
+
 def apply_unified_diff(original_content: str, diff_text: str) -> str:
     """Apply a unified diff to the original content string and return modified content.
 
@@ -70,8 +129,8 @@ def apply_unified_diff(original_content: str, diff_text: str) -> str:
     if not hunks:
         # If no hunks detected (e.g. whole file diff or addition)
         added_lines = [
-            l[1:] for l in diff_lines
-            if l.startswith("+") and not l.startswith("+++")
+            line[1:] for line in diff_lines
+            if line.startswith("+") and not line.startswith("+++")
         ]
         if added_lines:
             return "\n".join(added_lines) + "\n"
@@ -138,7 +197,7 @@ def apply_unified_diff(original_content: str, diff_text: str) -> str:
 
 
 class PatchApplicationService:
-    """Controlled local patch application ? demo workspace only."""
+    """Controlled local patch application – demo workspace only."""
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
@@ -155,7 +214,7 @@ class PatchApplicationService:
             )
 
     def _assert_safe_path(self, path: str) -> Path:
-        """Validate path is strictly within demo workspace ? prevents directory traversal."""
+        """Validate path is strictly within demo workspace – prevents directory traversal."""
         p = Path(path)
         if p.is_absolute() or path.startswith("/") or path.startswith("\\"):
             raise ForbiddenError(f"Absolute path '{path}' not permitted.")
@@ -273,11 +332,21 @@ class PatchApplicationService:
             # 4. Validate and apply patch diff to target files
             diff_content = candidate.diff_content
             changed_files = json.loads(candidate.changed_files_json)
+            if not changed_files:
+                raise PatchApplicationError("Candidate specifies no changed files.")
+
+            diff_sections = split_diff_by_file(diff_content)
+            diff_files = extract_diff_files(diff_content)
+            for df in diff_files:
+                self._assert_safe_path(df)
 
             for rel_path in changed_files:
                 target_file = self._assert_safe_path(rel_path)
+                file_diff = diff_sections.get(rel_path) or diff_sections.get("__single__")
+                if not file_diff:
+                    raise PatchApplicationError(f"No diff hunks found for declared file '{rel_path}'.")
                 old_content = target_file.read_text(encoding="utf-8") if target_file.exists() else ""
-                new_content = apply_unified_diff(old_content, diff_content)
+                new_content = apply_unified_diff(old_content, file_diff)
 
                 if new_content == old_content:
                     raise PatchApplicationError(f"File '{rel_path}' was not modified by the diff.")
@@ -340,8 +409,9 @@ class PatchApplicationService:
             # 7. Rollback from snapshot
             restore_status = "manual_action"
             try:
-                if snapshot_dir.exists() and workspace.exists():
-                    shutil.rmtree(str(workspace))
+                if snapshot_dir.exists():
+                    if workspace.exists():
+                        shutil.rmtree(str(workspace))
                     shutil.copytree(str(snapshot_dir), str(workspace))
                     restore_status = "restored"
                     logger.info("Successfully restored snapshot", extra={"snapshot": str(snapshot_dir)})

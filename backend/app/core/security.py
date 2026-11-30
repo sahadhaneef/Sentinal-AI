@@ -102,20 +102,29 @@ def verify_csrf(request: Request) -> None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="CSRF token mismatch or missing header.")
 
 
-async def check_idempotency(db, key: str | None):
-    """Check if an idempotency key was previously processed."""
+async def check_idempotency(db, key: str | None, endpoint: str | None = None, actor_id: str | None = None):
+    """Check if an idempotency key was previously processed for this endpoint and actor."""
     if not key:
         return None
     from sqlalchemy import select
 
     from ..db.models import IdempotencyRecord
-    return await db.scalar(select(IdempotencyRecord).where(IdempotencyRecord.key == key))
+    from .errors import ConflictError
+    rec = await db.scalar(select(IdempotencyRecord).where(IdempotencyRecord.key == key))
+    if rec:
+        if endpoint and rec.endpoint != endpoint:
+            raise ConflictError("Idempotency-Key cannot be reused across different endpoints.")
+        if actor_id and rec.actor_id != actor_id:
+            raise ConflictError("Idempotency-Key cannot be reused by a different actor.")
+    return rec
 
 
 async def record_idempotency(db, key: str | None, endpoint: str, actor_id: str, status_code: int, response_json: str):
-    """Record processed idempotency key."""
+    """Record processed idempotency key safely under concurrency."""
     if not key:
         return
+    from sqlalchemy.exc import IntegrityError
+
     from ..db.models import IdempotencyRecord
     rec = IdempotencyRecord(
         key=key,
@@ -125,4 +134,7 @@ async def record_idempotency(db, key: str | None, endpoint: str, actor_id: str, 
         response_json=response_json,
     )
     db.add(rec)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()

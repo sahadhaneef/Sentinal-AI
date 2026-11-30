@@ -25,11 +25,16 @@ async def lifespan(app: FastAPI):
     await init_db()
     logger.info("Database initialised.")
 
-    # Automatically recover and resume interrupted workflows from DB
+    # Automatically recover and resume interrupted workflows & stale dispatcher jobs from DB
     from .db.session import get_session_factory
     from .services.manager import ManagerAgent
+    from .workers.dispatcher import get_dispatcher
     factory = get_session_factory()
     async with factory() as session:
+        dispatcher = get_dispatcher()
+        recovered_jobs = await dispatcher.recover_stale_jobs(session)
+        if recovered_jobs:
+            logger.info("Recovered stale dispatcher jobs on startup", extra={"count": len(recovered_jobs)})
         manager = ManagerAgent(session)
         resumed = await manager.resume_interrupted_workflows()
         if resumed:

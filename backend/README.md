@@ -28,6 +28,7 @@ backend/
 ??? alembic/                        # Alembic database migrations
 ?   ??? env.py                      # Async/sync Alembic migration environment
 ?   ??? versions/                   # Versioned migration scripts
+?       ??? e3849a79e6b2_...py      # WorkflowJob table + partial index migrations
 ??? app/
 ?   ??? main.py                     # FastAPI application setup, CORS, session & error handling
 ?   ??? core/
@@ -37,7 +38,7 @@ backend/
 ?   ?   ??? security.py             # Session signing, CSRF protection, actor derivation, idempotency
 ?   ??? db/
 ?   ?   ??? base.py                 # DB initialization & deterministic demo app seed data
-?   ?   ??? models.py               # 15 SQLAlchemy ORM models + idempotency records
+?   ?   ??? models.py               # 16 SQLAlchemy ORM models + WorkflowJob + idempotency records
 ?   ?   ??? session.py              # Async engine & session factory (SQLite / aiosqlite)
 ?   ??? schemas/
 ?   ?   ??? common.py               # Pydantic v2 wire models strictly matching frontend contracts
@@ -47,7 +48,7 @@ backend/
 ?   ?   ??? manager.py              # Manager Agent persistent state machine & crash recovery
 ?   ?   ??? apply.py                # Secure local patch application service with snapshots & rollback
 ?   ??? workers/
-?   ?   ??? dispatcher.py           # Durable background workflow dispatcher
+?   ?   ??? dispatcher.py           # Durable background workflow dispatcher with lease management
 ?   ??? api/
 ?       ??? v1/
 ?           ??? router.py           # Unified v1 router
@@ -60,7 +61,7 @@ backend/
 ?           ??? agents.py           # GET /api/v1/agents, /agents/{type}
 ?           ??? patches.py          # GET /api/v1/patches/{id}, /validation
 ?           ??? approvals.py        # POST /api/v1/incidents/{id}/decision, /apply
-?           ??? settings.py         # GET/PATCH /api/v1/settings
+?           ??? settings.py         # GET/PATCH /api/v1/settings (partial updates supported)
 ??? demo_app/
 ?   ??? workspace/                  # Designated local sample application (Registration API)
 ?       ??? src/registration.py     # Buggy target module (NullReferenceError)
@@ -70,6 +71,8 @@ backend/
 ?   ??? test_apply.py               # 7 patch engine, diff, hash, path traversal & rollback tests
 ?   ??? test_security.py            # 5 auth, CSRF, idempotency & approval safety gate tests
 ?   ??? test_integration.py         # 31 integration tests covering all 20 required scenarios
+?   ??? test_agents_and_workflow.py # 11 agent hardening & workflow state machine tests
+?   ??? test_dispatcher_and_concurrency.py  # 5 dispatcher, lease, recovery & concurrency tests
 ??? pyproject.toml
 ??? alembic.ini
 ??? .env.example
@@ -116,7 +119,7 @@ The server starts at `http://127.0.0.1:8000`.
 ### 4. Run the Test Suite & Linter
 
 ```powershell
-# Run all 43 tests
+# Run all 57 tests
 python -m pytest tests/ -v
 
 # Run code style and linter checks

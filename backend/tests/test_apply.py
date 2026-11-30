@@ -3,46 +3,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import CandidateStaleError, ForbiddenError
-from app.db.models import Application, Incident, IncidentRun, PatchCandidate, ValidationResult
+from app.db.models import Incident, IncidentRun, PatchCandidate
 from app.services.apply import PatchApplicationService, apply_unified_diff, compute_patch_hash
 
+
 def test_apply_unified_diff_unit():
-    original = (
-        "def hello():\n"
-        "    # comment\n"
-        "    msg = 'bad'\n"
-        "    return msg\n"
-    )
-    diff = (
-        "--- a/file.py\n"
-        "+++ b/file.py\n"
-        "@@ -1,4 +1,4 @@\n"
-        " def hello():\n"
-        "     # comment\n"
-        "-    msg = 'bad'\n"
-        "+    msg = 'good'\n"
-        "     return msg\n"
-    )
-    patched = apply_unified_diff(original, diff)
-    assert "msg = 'good'" in patched
-    assert "msg = 'bad'" not in patched
-
-
-def test_patch_hash_computation():
-    diff = "--- a/test.py\n+++ b/test.py\n@@ -1 +1 @@\n-a\n+b\n"
-    hash1 = compute_patch_hash(diff)
-    # Windows CRLF should produce same hash after normalization
-    hash2 = compute_patch_hash(diff.replace("\n", "\r\n"))
-    assert hash1.startswith("sha256:")
-    assert hash1 == hash2
-
-
-@pytest.mark.asyncio
-async def test_strict_hash_mismatch_rejected(db_session: AsyncSession):
     original = (
         "def hello():\n"
         "    # comment\n"

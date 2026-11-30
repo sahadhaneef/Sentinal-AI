@@ -112,8 +112,31 @@ Rather than relying on volatile in-memory queues or fire-and-forget background t
 - Records all agent inputs, outputs, tokens, and duration metrics in `agent_executions`.
 
 ### Automatic Startup Recovery
-Upon server start or reboot, FastAPI lifespan hooks invoke `manager.resume_interrupted_workflows()`:
-- Queries any incident runs stuck in transient states (`diagnosing`, `generating_patch`, `validating`, `applying`, `verifying`).
+Upon server start or reboot, FastAPI lifespan hooks invoke both `dispatcher.recover_stale_jobs()` and `manager.resume_interrupted_workflows()`:
+- `recover_stale_jobs()`: Reclaims any `WorkflowJob` rows in `claimed` or `running` state whose `lease_expires_at` has passed, re-queuing them for the next available worker.
+- `resume_interrupted_workflows()`: Queries any incident runs stuck in transient states (`diagnosing`, `generating_patch`, `validating`, `applying`, `verifying`, `approved`, `restoring`).
 - Inspects persisted database records to determine the latest completed phase.
 - Resumes execution automatically from the exact point of interruption without losing state or creating duplicate runs.
+
+### New Terminal States
+
+| State | Trigger | Description |
+|---|---|---|
+| `cancelled` | `POST /incidents/{id}/workflow/cancel` | Operator manually cancels an active run |
+| `timed_out` | Agent exceeds `timeout_seconds` | Agent call exceeded `asyncio.wait_for` deadline |
+
+Both `cancelled` and `timed_out` can transition to `reported` for final audit documentation.
+
+### WorkflowJob Table
+The `workflow_jobs` table persists each background execution with:
+- `status`: `queued → claimed → running → completed | failed | cancelled`
+- `worker_id`: ID of the claiming worker instance
+- `lease_expires_at`: Timestamp after which any other worker may steal the job
+- `attempt` / `max_attempts`: Tracks retries on transient failures
+- Partial unique index `uq_active_job_per_incident` prevents double-enqueuing
+
+### Restoring State Outcomes
+If patch application fails (apply service raises), the run enters `restoring`. After restore:
+- Restore succeeds → `unresolved` (normal failure path, no code change remains)
+- Restore itself fails → `manual_review` (workspace may be in unknown state; human must inspect)
 
