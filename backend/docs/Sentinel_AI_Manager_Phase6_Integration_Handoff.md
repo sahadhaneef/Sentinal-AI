@@ -316,7 +316,7 @@ resume only after the one accepted approval.
 | Active-run race | `IncidentRun` partial unique index and conflict handling exist; index is SQLite-specific. Existing run selection is not a full admission CAS. | Basic race guard exists; multi-database and invocation fencing unverified. |
 | Incident deduplication | `Incident.fingerprint` has a global unique constraint; query and retry are not application-scoped. | Unresolved; desired key is `(application_id, fingerprint)`. Existing duplicate fingerprints require an explicit data reconciliation migration before constraint change. |
 | Synthetic evidence | Diagnosis stage accepts missing artifact IDs and creates `art_code_*` IDs and placeholder excerpts. Diagnosis stub emits `stub_art_*`. | Unresolved in workflow. New citation DTO rejects unverifiable evidence, but Manager stage is not wired to it. |
-| Migration history | Initial migration `2dbc2c39ef2d` was empty; following revisions relied on tables/indexes from that absent baseline. | Repaired with explicit Alembic create/drop operations for the original schema and existence guards for legacy ORM-created tables in the two additive revisions. Fresh and initial-revision-to-head disposable upgrades pass. Existing current-head prototype DB copy remains at head with its application row and foreign-key check clean. Broader supported legacy DB variants still need a separately curated fixture. |
+| Migration history | Initial migration `2dbc2c39ef2d` was empty; following revisions relied on tables/indexes from that absent baseline. | Repaired with explicit Alembic create operations for the original schema and existence guards for legacy ORM-created tables in the two additive revisions. The initial downgrade intentionally preserves original tables because migration ownership cannot be inferred safely. Fresh and initial-revision-to-head disposable upgrades pass. Existing current-head prototype DB copy remains at head with its application row and foreign-key check clean. Broader supported legacy DB variants still need a separately curated fixture. |
 | Artifact storage | `Artifact.content` is text in the operational DB; no immutable byte storage adapter or revision/artifact scope registry. | Unresolved. New DTOs do not constitute storage implementation. |
 | Restart recovery | Durable workflow jobs, leases and stale-job recovery exist. | Review gate and accepted invocation recovery are not implemented; recovery currently continues from `generating_patch`. |
 | Dispatcher ownership/fencing | `WorkflowJob.worker_id` and leases exist, but stage commits are not comprehensively fenced on lease ownership. | Unresolved for Diagnosis acceptance and stale workers. |
@@ -368,6 +368,9 @@ Verification:
 - Exact schema matching against a broader set of supported deployed database
   variants and a migration smoke check on non-SQLite databases remain
   unverified. No project database was modified.
+- Downgrading to base intentionally retains the original schema tables; this
+  avoids deleting tables that may have predated Alembic ownership. It is not a
+  schema-removal downgrade.
 
 ## 8. D4 readiness verdict
 
