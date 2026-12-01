@@ -112,21 +112,21 @@ The body is UTF-8 JSON with exactly these top-level members:
   "application_id": "app-1",
   "repository_id": "repo-1",
   "revision_id": "rev-1",
-  "repository_revision": "a40-character-or-other-registered-immutable-token",
+  "repository_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "snapshot_id": "snapshot-1",
   "files": [
     {
       "path": "src/example.py",
       "artifact_id": "source-1",
-      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-      "size_bytes": 64
+      "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+      "size_bytes": 6
     }
   ]
 }
 ```
 
-The literal above illustrates shape only; the digest and size in an actual
-manifest must be calculated from the exact stored source bytes.
+The valid example declares the exact six bytes `hello\n`, whose SHA-256 is
+`5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03`.
 
 | Limit / rule | Final value |
 | --- | ---: |
