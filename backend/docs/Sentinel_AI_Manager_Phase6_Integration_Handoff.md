@@ -58,11 +58,12 @@ The Diagnosis developer can implement manifest validation against this
 contract independently. D4C.2 and D4C.3 remain blocked on actual Manager
 runtime implementation and review.
 
-No Diagnosis files were copied or changed. The publication candidate consists
-only of the contract package/module, its contract tests and this handoff.
-Migration repair and its tests are a separate local change set and must not be
-included in a contract-only publication commit. Neither set has been
-committed or pushed yet.
+No Diagnosis files were copied or changed. The published contract change
+contains only the contract package/module, its contract tests and this
+handoff. Migration repair and its tests are a separate local change set and
+must not be included in a contract-only publication commit. The contract
+change is published as `5f2709da9d7386ec01c77ee369914a42f027c9e3`; migration
+changes remain local and uncommitted.
 
 ## 1. Canonical operational database and transaction decision
 
@@ -143,7 +144,7 @@ manifest must be calculated from the exact stored source bytes.
   backslash, drive/colon, NUL, non-portable or Windows reserved components |
 | Duplicates | Reject duplicate paths case-insensitively and duplicate artifact
   IDs within one manifest |
-| Binding | All six scope coordinates must exactly match the registered revision
+| Binding | All five manifest scope coordinates must exactly match the registered revision
   and snapshot |
 | Missing/conflicting items | Reject the whole manifest/read; no partial or
   fallback content |
