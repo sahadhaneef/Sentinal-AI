@@ -1,4 +1,5 @@
 """FastAPI main application."""
+
 from __future__ import annotations
 
 import uuid
@@ -25,10 +26,17 @@ async def lifespan(app: FastAPI):
     await init_db()
     logger.info("Database initialised.")
 
+    from .agents.registry import configure_diagnosis_worker_from_settings
+
+    configured = configure_diagnosis_worker_from_settings()
+    if configured is not None:
+        logger.info("Registered configured real Diagnosis worker", extra={"worker": configured.name})
+
     # Automatically recover and resume interrupted workflows & stale dispatcher jobs from DB
     from .db.session import get_session_factory
     from .services.manager import ManagerAgent
     from .workers.dispatcher import get_dispatcher
+
     factory = get_session_factory()
     async with factory() as session:
         dispatcher = get_dispatcher()

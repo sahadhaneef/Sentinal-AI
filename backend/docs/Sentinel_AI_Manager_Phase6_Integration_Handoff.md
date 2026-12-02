@@ -391,3 +391,126 @@ Do not create `integration-manager-diagnosis` until both developers review the
 canonical schema and these contracts, Manager implements the persistence and
 gates, migration upgrades are verified against supported databases, and
 runtime acceptance tests pass. This remains a controlled working prototype.
+
+## 9. Current Manager implementation review (2026-12-02)
+
+This section supersedes the “outstanding” implementation status in sections 5–8
+for the current local worktree. The published Diagnosis implementation was
+reviewed at `origin/Diagno-Agent` commit
+`6bb1e452e38ed9f6fa4ce8b409f255d698df67d6`. Its independent backend was not
+copied or merged into Manager. Manager uses the strict boundary in
+`app/diagnosis/contracts.py` and an explicitly configured worker entrypoint.
+
+### References and publication state
+
+- Diagnosis reference: published `Diagno-Agent`
+  `6bb1e452e38ed9f6fa4ce8b409f255d698df67d6`.
+- Migration repair: published to `manager-backend` as
+  `38882e27446ed92c1139891a82c211a0216e6cc7` (baseline migration repair and
+  idempotent legacy upgrades).
+- Manager integration: **local and uncommitted**, based on published
+  `manager-backend` commit `38882e2`. There is no published Manager integration
+  commit and no joint integration branch. Do not treat this worktree as an
+  approval or readiness signal from the Diagnosis developer.
+
+### Manager-owned persistence and service interfaces
+
+The canonical operational database remains Manager's SQLAlchemy database.
+The new Manager-owned ORM records in `app/db/models.py` are
+`Repository`, `RegisteredRevision`, `SourceManifestEntry`,
+`ScopedArtifactBinding`, `DiagnosisInvocation`, `DiagnosisProvenance` and
+`DiagnosisReviewDecision`; the existing `Diagnosis`, `Incident`,
+`AgentExecution` and `Artifact` records gained scope/provenance fields.
+Alembic revision `69f64c252b64` adds these tables and fields on top of
+`e3849a79e6b2`. That Phase 6 migration is local, unreviewed and unverified;
+only the preceding baseline repair has been published.
+
+`app/diagnosis/repository.py` supplies `ManagerDiagnosisStore`,
+`SyncDatabaseDiagnosisReaders`, and `DetachedDiagnosisReaders`. Its async
+registration operations are `register_repository`,
+`register_immutable_revision` and `register_scoped_incident_artifact`.
+Registration stores source/manifest bytes by content address and binds
+manifest path, digest, size, application, repository, revision and snapshot
+in Manager metadata. At admission, `build_detached_readers` verifies the
+registered manifest and source blobs, then gives the worker detached bytes
+and metadata. The authoritative metadata source is the Manager database
+(`Artifact` plus `ScopedArtifactBinding`), cross-checked against immutable
+blob bytes; worker-supplied metadata is never authoritative.
+
+`app/services/diagnosis_supervisor.py` owns durable admission, current-state
+checks, cancellation, retry classification, deadline/fence checks, citation
+verification and transactional result acceptance. The Manager adapter
+commits `DiagnosisInvocation` and `AgentExecution` before worker execution.
+Atomic acceptance conditionally updates the invocation, run, incident and
+workflow lease, then persists `Diagnosis`, `DiagnosisProvenance`, execution
+completion and the incident event in one transaction. `ManagerAgent` invokes
+this supervisor only for `RegisteredDiagnosisAgent`; configuration uses
+`diagnosis_worker_entrypoint=module:factory` and the worker must be installed
+in the Manager runtime. No module path is hardcoded to Diagnosis's independent
+backend.
+When no `RegisteredDiagnosisAgent` is configured, Manager stops at
+`manual_review`; it refuses the prior stub/legacy execution route.
+
+Incident creation accepts optional `repository_id`, `revision_id`,
+`snapshot_id` and `source_log_artifact_id`; supervised admission requires one
+active immutable registration matching that scope. The existing incident
+`repository_revision` remains the exact immutable revision string. Callers
+that have not registered a snapshot cannot enter the trusted Diagnosis path.
+
+### Human review endpoint and authorization
+
+`POST /api/v1/incidents/{incident_id}/diagnosis/review` accepts a strict
+`DiagnosisReviewRequest` containing diagnosis ID, run ID, repository revision,
+result SHA-256, decision and optional reason. `require_permission` enforces
+`diagnosis:review` for reviewer/admin roles; the actor ID and role come from
+the signed session identity, not the request body. The Manager service checks
+the active run and awaiting-review state, recomputes the diagnosis digest from
+persisted fields, and rejects mismatches or duplicate final decisions.
+Approval advances to `diagnosis_approved`; rejection moves to `manual_review`;
+`request_review` records a nonfinal event. Incident detail returns the review
+state and exact digest. `run_repair_stage` independently requires persisted
+approval, including for direct endpoint calls. Patch candidate approval and
+the existing apply gate remain separate and unchanged.
+
+Prototype limitation: the existing login endpoint accepts a role choice and
+does not authenticate against a user directory or identity provider. The
+permission check is therefore a Manager-side prototype policy, not production
+identity assurance. A real reviewer identity provider and role assignment
+remain required before relying on this gate outside the controlled prototype.
+
+### Verification and remaining readiness
+
+The baseline migration repair commit's previous verification record is in
+section 7: fresh and initial-schema-to-head disposable upgrade checks passed,
+with preserved rows and clean SQLite foreign-key checks. Phase 6 verification
+was run on Windows through the installed Python 3.13 launcher because `python`
+and `py` are not on PATH and `.venv/Scripts/python.exe` still points to the
+inaccessible Windows Store alias. Attempts to refresh/repoint that venv did not
+make its executable usable; the checked-in project files were preserved.
+
+- Complete backend suite: **99 passed, 2 skipped**.
+- Focused Phase 6, contract, migration, workflow and security suite:
+  **65 passed**.
+- Migration module: **3 passed**. This includes empty database to head,
+  upgrade from the repaired initial baseline with row preservation, and
+  upgrade from Phase 5 with row preservation; SQLite foreign-key checks are
+  clean and the final revision is `69f64c252b64`.
+- Ruff lint across the backend: passed.
+- Ruff format check on all 24 Phase 6-modified Python/migration files: passed.
+- Whole-repository Ruff format check: **19 untouched files remain unformatted**;
+  those unrelated files were not reformatted.
+- `git diff --check`: passed.
+- Focused regression coverage now exercises admission replay and duplicate
+  fencing, Manager worker registration, atomic acceptance/provenance, eligible
+  retry, cancellation, stale-worker rejection, source/manifest/blob integrity,
+  authoritative metadata conflict, reviewer authorization, Repair service/API
+  gates, and Windows superscript device names.
+
+Remaining before joint integration: Linux verification; a normal runnable
+project virtualenv; stronger review-digest tamper and cross-database concurrency
+coverage; runtime testing against the published Diagnosis worker package and
+supported production database; and agreement/review by the Diagnosis developer.
+The Manager Phase 6 changes are **ready for review**, but not ready for joint
+integration or production use. Publishing this integration as a commit or
+creating the joint branch remains pending. SENTINEL AI remains a controlled
+working prototype.

@@ -5,6 +5,7 @@ Never accepts arbitrary paths or runs arbitrary commands.
 Creates snapshots before applying and restores on failure.
 Executes actual verification tests and records actual outcomes.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -23,6 +24,7 @@ from ..core.config import get_settings
 from ..core.errors import CandidateStaleError, ForbiddenError, ValidationError
 from ..core.logging import get_logger
 from ..db.models import ApplicationAttempt, VerificationResult
+from ..diagnosis.contracts import validate_manifest_path
 
 if TYPE_CHECKING:
     from ..db.models import Incident, IncidentRun, PatchCandidate
@@ -128,10 +130,7 @@ def apply_unified_diff(original_content: str, diff_text: str) -> str:
 
     if not hunks:
         # If no hunks detected (e.g. whole file diff or addition)
-        added_lines = [
-            line[1:] for line in diff_lines
-            if line.startswith("+") and not line.startswith("+++")
-        ]
+        added_lines = [line[1:] for line in diff_lines if line.startswith("+") and not line.startswith("+++")]
         if added_lines:
             return "\n".join(added_lines) + "\n"
         raise PatchApplicationError("No valid hunks found in unified diff.")
@@ -178,15 +177,12 @@ def apply_unified_diff(original_content: str, diff_text: str) -> str:
 
         if matched_idx == -1:
             raise PatchApplicationError(
-                f"Failed to match hunk at line {old_start}. Expected context:\n"
-                + "\n".join(expected_old_lines[:5])
+                f"Failed to match hunk at line {old_start}. Expected context:\n" + "\n".join(expected_old_lines[:5])
             )
 
         # Replace old lines with new lines
         working_lines = (
-            working_lines[:matched_idx]
-            + replacement_new_lines
-            + working_lines[matched_idx + len(expected_old_lines) :]
+            working_lines[:matched_idx] + replacement_new_lines + working_lines[matched_idx + len(expected_old_lines) :]
         )
         offset_adjustment += len(replacement_new_lines) - len(expected_old_lines)
 
@@ -209,14 +205,16 @@ class PatchApplicationService:
 
     def _assert_allowed_app(self, application_id: str) -> None:
         if application_id != self.settings.demo_app_id:
-            raise ForbiddenError(
-                f"Only the configured demo application '{self.settings.demo_app_id}' may be patched."
-            )
+            raise ForbiddenError(f"Only the configured demo application '{self.settings.demo_app_id}' may be patched.")
 
     def _assert_safe_path(self, path: str) -> Path:
-        """Validate path is strictly within demo workspace – prevents directory traversal."""
-        p = Path(path)
-        if p.is_absolute() or path.startswith("/") or path.startswith("\\"):
+        """Validate path is strictly within demo workspace – prevents traversal and reserved names."""
+        try:
+            safe_rel = validate_manifest_path(path)
+        except ValueError as exc:
+            raise ForbiddenError(f"Unsafe or reserved path '{path}' not permitted.") from exc
+        p = Path(safe_rel)
+        if p.is_absolute() or safe_rel.startswith("/") or safe_rel.startswith("\\"):
             raise ForbiddenError(f"Absolute path '{path}' not permitted.")
         resolved = (self._demo_workspace / p).resolve()
         try:
@@ -236,11 +234,14 @@ class PatchApplicationService:
         raw_actual = "sha256:" + hashlib.sha256(diff_content.encode("utf-8")).hexdigest()
 
         if expected_hash != actual and expected_hash != raw_actual:
-            logger.error("Strict patch hash check failed", extra={
-                "expected": expected_hash,
-                "normalized_actual": actual,
-                "raw_actual": raw_actual,
-            })
+            logger.error(
+                "Strict patch hash check failed",
+                extra={
+                    "expected": expected_hash,
+                    "normalized_actual": actual,
+                    "raw_actual": raw_actual,
+                },
+            )
             raise CandidateStaleError()
 
     async def execute_verification_tests(self) -> tuple[int, str, list[dict[str, Any]], int]:
@@ -367,22 +368,22 @@ class PatchApplicationService:
                 candidate_id=candidate.id,
                 status="passed" if exit_code == 0 else "failed",
                 checks_json=json.dumps(checks),
-                monitoring_observation_json=json.dumps({
-                    "observation": (
-                        "No recurrence in one verified observation cycle."
-                        if exit_code == 0
-                        else f"Verification failed with exit code {exit_code}: {test_output[:200]}"
-                    )
-                }),
+                monitoring_observation_json=json.dumps(
+                    {
+                        "observation": (
+                            "No recurrence in one verified observation cycle."
+                            if exit_code == 0
+                            else f"Verification failed with exit code {exit_code}: {test_output[:200]}"
+                        )
+                    }
+                ),
                 evidence_artifact_id=f"verify_{candidate.id}",
             )
             self.session.add(verification)
 
             # 6. Check test outcome
             if exit_code != 0:
-                raise PatchApplicationError(
-                    f"Verification test failed with exit code {exit_code}:\n{test_output}"
-                )
+                raise PatchApplicationError(f"Verification test failed with exit code {exit_code}:\n{test_output}")
 
             # Verification passed!
             after_revision = candidate.base_revision + "_patched_" + candidate.id[:8]

@@ -1,4 +1,5 @@
 """Centralised exception types and HTTP error helpers."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -64,6 +65,14 @@ class ApprovalRequiredError(SentinelError):
 
     def __init__(self) -> None:
         super().__init__("Approve this exact candidate before applying.")
+
+
+class DiagnosisApprovalRequiredError(SentinelError):
+    code = "DIAGNOSIS_APPROVAL_REQUIRED"
+    status = 409
+
+    def __init__(self, msg: str = "Approve the completed diagnosis before running Repair.") -> None:
+        super().__init__(msg)
 
 
 class TestsNotPassedError(SentinelError):

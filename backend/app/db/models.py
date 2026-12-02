@@ -1,4 +1,5 @@
 """SQLAlchemy ORM models for all 15 database entities."""
+
 from __future__ import annotations
 
 import uuid
@@ -31,6 +32,7 @@ class Base(DeclarativeBase):
 
 # ?? Applications ?????????????????????????????????????????????????????????????
 
+
 class Application(Base):
     __tablename__ = "applications"
 
@@ -50,6 +52,7 @@ class Application(Base):
 
 # ?? Incidents ?????????????????????????????????????????????????????????????????
 
+
 class Incident(Base):
     __tablename__ = "incidents"
     __table_args__ = (
@@ -68,6 +71,10 @@ class Incident(Base):
     status: Mapped[str] = mapped_column(String, default="detected")
     current_stage: Mapped[str] = mapped_column(String, default="detected")
     repository_revision: Mapped[str] = mapped_column(String, default="HEAD")
+    repository_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    source_log_artifact_id: Mapped[str | None] = mapped_column(String, nullable=True)
     active_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
     detected_at: Mapped[datetime] = mapped_column(default=_now)
     resolved_at: Mapped[datetime | None] = mapped_column(nullable=True)
@@ -78,12 +85,17 @@ class Incident(Base):
     runs: Mapped[list[IncidentRun]] = relationship(back_populates="incident", cascade="all, delete-orphan")
     events: Mapped[list[IncidentEvent]] = relationship(back_populates="incident", cascade="all, delete-orphan")
     diagnoses: Mapped[list[Diagnosis]] = relationship(back_populates="incident", cascade="all, delete-orphan")
-    patch_candidates: Mapped[list[PatchCandidate]] = relationship(back_populates="incident", cascade="all, delete-orphan")
-    approval_decisions: Mapped[list[ApprovalDecision]] = relationship(back_populates="incident", cascade="all, delete-orphan")
+    patch_candidates: Mapped[list[PatchCandidate]] = relationship(
+        back_populates="incident", cascade="all, delete-orphan"
+    )
+    approval_decisions: Mapped[list[ApprovalDecision]] = relationship(
+        back_populates="incident", cascade="all, delete-orphan"
+    )
     reports: Mapped[list[IncidentReport]] = relationship(back_populates="incident", cascade="all, delete-orphan")
 
 
 # ?? Incident Runs ?????????????????????????????????????????????????????????????
+
 
 class IncidentRun(Base):
     __tablename__ = "incident_runs"
@@ -111,6 +123,7 @@ class IncidentRun(Base):
 
 # ?? Agent Executions ??????????????????????????????????????????????????????????
 
+
 class AgentExecution(Base):
     __tablename__ = "agent_executions"
 
@@ -124,17 +137,17 @@ class AgentExecution(Base):
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     output_artifact_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    invocation_id: Mapped[str | None] = mapped_column(String, nullable=True)
 
     run: Mapped[IncidentRun] = relationship(back_populates="agent_executions")
 
 
 # ?? Incident Events (append-only audit) ???????????????????????????????????????
 
+
 class IncidentEvent(Base):
     __tablename__ = "incident_events"
-    __table_args__ = (
-        Index("ix_events_incident_occurred", "incident_id", "occurred_at"),
-    )
+    __table_args__ = (Index("ix_events_incident_occurred", "incident_id", "occurred_at"),)
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
     incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id"), nullable=False)
@@ -150,6 +163,7 @@ class IncidentEvent(Base):
 
 # ?? Diagnoses ?????????????????????????????????????????????????????????????????
 
+
 class Diagnosis(Base):
     __tablename__ = "diagnoses"
 
@@ -162,6 +176,17 @@ class Diagnosis(Base):
     suggested_direction: Mapped[str] = mapped_column(Text, default="")
     evidence_json: Mapped[str] = mapped_column(Text, default="[]")
     status: Mapped[str] = mapped_column(String, default="completed")  # completed|manual_review
+    application_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_revision: Mapped[str | None] = mapped_column(String, nullable=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    execution_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    invocation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    result_sha256: Mapped[str | None] = mapped_column(String, nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String, nullable=True)
+    provider: Mapped[str | None] = mapped_column(String, nullable=True)
+    review_status: Mapped[str] = mapped_column(String, default="pending_review", server_default="pending_review")
     created_at: Mapped[datetime] = mapped_column(default=_now)
 
     incident: Mapped[Incident] = relationship(back_populates="diagnoses")
@@ -169,11 +194,10 @@ class Diagnosis(Base):
 
 # ?? Patch Candidates ??????????????????????????????????????????????????????????
 
+
 class PatchCandidate(Base):
     __tablename__ = "patch_candidates"
-    __table_args__ = (
-        Index("ix_candidates_incident_version", "incident_id", "version"),
-    )
+    __table_args__ = (Index("ix_candidates_incident_version", "incident_id", "version"),)
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
     incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id"), nullable=False)
@@ -185,17 +209,24 @@ class PatchCandidate(Base):
     diff_content: Mapped[str] = mapped_column(Text, default="")
     changed_files_json: Mapped[str] = mapped_column(Text, default="[]")
     rationale: Mapped[str] = mapped_column(Text, default="")
-    status: Mapped[str] = mapped_column(String, default="proposed")  # proposed|validated|failed|stale|approved|rejected|applied
+    status: Mapped[str] = mapped_column(
+        String, default="proposed"
+    )  # proposed|validated|failed|stale|approved|rejected|applied
     created_at: Mapped[datetime] = mapped_column(default=_now)
     updated_at: Mapped[datetime] = mapped_column(default=_now, onupdate=_now)
 
     incident: Mapped[Incident] = relationship(back_populates="patch_candidates")
-    validation_results: Mapped[list[ValidationResult]] = relationship(back_populates="candidate", cascade="all, delete-orphan")
+    validation_results: Mapped[list[ValidationResult]] = relationship(
+        back_populates="candidate", cascade="all, delete-orphan"
+    )
     approval_decisions: Mapped[list[ApprovalDecision]] = relationship(back_populates="candidate")
-    application_attempts: Mapped[list[ApplicationAttempt]] = relationship(back_populates="candidate", cascade="all, delete-orphan")
+    application_attempts: Mapped[list[ApplicationAttempt]] = relationship(
+        back_populates="candidate", cascade="all, delete-orphan"
+    )
 
 
 # ?? Validation Results ????????????????????????????????????????????????????????
+
 
 class ValidationResult(Base):
     __tablename__ = "validation_results"
@@ -214,6 +245,7 @@ class ValidationResult(Base):
 
 
 # ?? Approval Decisions ????????????????????????????????????????????????????????
+
 
 class ApprovalDecision(Base):
     __tablename__ = "approval_decisions"
@@ -234,6 +266,7 @@ class ApprovalDecision(Base):
 
 # ?? Application Attempts ??????????????????????????????????????????????????????
 
+
 class ApplicationAttempt(Base):
     __tablename__ = "application_attempts"
 
@@ -247,10 +280,13 @@ class ApplicationAttempt(Base):
     restore_status: Mapped[str] = mapped_column(String, default="not_needed")  # not_needed|restored|manual_action
 
     candidate: Mapped[PatchCandidate] = relationship(back_populates="application_attempts")
-    verification_results: Mapped[list[VerificationResult]] = relationship(back_populates="application_attempt", cascade="all, delete-orphan")
+    verification_results: Mapped[list[VerificationResult]] = relationship(
+        back_populates="application_attempt", cascade="all, delete-orphan"
+    )
 
 
 # ?? Verification Results ??????????????????????????????????????????????????????
+
 
 class VerificationResult(Base):
     __tablename__ = "verification_results"
@@ -269,6 +305,7 @@ class VerificationResult(Base):
 
 # ?? Incident Reports ??????????????????????????????????????????????????????????
 
+
 class IncidentReport(Base):
     __tablename__ = "incident_reports"
 
@@ -285,6 +322,7 @@ class IncidentReport(Base):
 
 # ?? Artifacts ?????????????????????????????????????????????????????????????????
 
+
 class Artifact(Base):
     __tablename__ = "artifacts"
 
@@ -296,10 +334,13 @@ class Artifact(Base):
     redacted: Mapped[bool] = mapped_column(Boolean, default=False)
     size_bytes: Mapped[int] = mapped_column(Integer, default=0)
     content: Mapped[str] = mapped_column(Text, default="")
+    blob_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_immutable: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
     created_at: Mapped[datetime] = mapped_column(default=_now)
 
 
 # ?? Code Index Entries ????????????????????????????????????????????????????????
+
 
 class CodeIndexEntry(Base):
     __tablename__ = "code_index_entries"
@@ -318,6 +359,7 @@ class CodeIndexEntry(Base):
 
 # ?? Settings ??????????????????????????????????????????????????????????????????
 
+
 class Setting(Base):
     __tablename__ = "settings"
 
@@ -327,6 +369,7 @@ class Setting(Base):
 
 
 # ?? Idempotency Records ???????????????????????????????????????????????????????
+
 
 class IdempotencyRecord(Base):
     __tablename__ = "idempotency_records"
@@ -340,6 +383,7 @@ class IdempotencyRecord(Base):
 
 
 # ?? Workflow Jobs (durable dispatcher queue) ??????????????????????????????????
+
 
 class WorkflowJob(Base):
     __tablename__ = "workflow_jobs"
@@ -357,7 +401,9 @@ class WorkflowJob(Base):
     incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id"), nullable=False)
     run_id: Mapped[str | None] = mapped_column(String, nullable=True)
     job_type: Mapped[str] = mapped_column(String, default="automated_pipeline")
-    status: Mapped[str] = mapped_column(String, default="queued")  # queued|claimed|running|completed|failed|cancelled|timed_out
+    status: Mapped[str] = mapped_column(
+        String, default="queued"
+    )  # queued|claimed|running|completed|failed|cancelled|timed_out
     actor_id: Mapped[str] = mapped_column(String, default="dispatcher")
     worker_id: Mapped[str | None] = mapped_column(String, nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(nullable=True)
@@ -369,3 +415,210 @@ class WorkflowJob(Base):
     updated_at: Mapped[datetime] = mapped_column(default=_now, onupdate=_now)
     started_at: Mapped[datetime | None] = mapped_column(nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
+
+
+# ?? Repositories & Canonical Immutable Revisions ????????????????????????????????
+
+
+class Repository(Base):
+    __tablename__ = "repositories"
+    __table_args__ = (
+        UniqueConstraint("application_id", "slug", name="uq_repository_app_slug"),
+        Index("ix_repositories_app", "application_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    slug: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, default="active")  # active|archived
+    created_at: Mapped[datetime] = mapped_column(default=_now)
+    updated_at: Mapped[datetime] = mapped_column(default=_now, onupdate=_now)
+
+
+class RegisteredRevision(Base):
+    __tablename__ = "registered_revisions"
+    __table_args__ = (
+        UniqueConstraint(
+            "application_id",
+            "repository_id",
+            "repository_revision",
+            "snapshot_id",
+            name="uq_registered_revision_scope",
+        ),
+        Index("ix_registered_revisions_lookup", "application_id", "repository_id", "id"),
+        Index("ix_registered_revisions_app_rev", "application_id", "repository_revision"),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    repository_id: Mapped[str] = mapped_column(ForeignKey("repositories.id"), nullable=False)
+    repository_revision: Mapped[str] = mapped_column(String, nullable=False)
+    snapshot_id: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    manifest_artifact_id: Mapped[str] = mapped_column(ForeignKey("artifacts.id"), nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(String, nullable=False)
+    manifest_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String, default="active")  # active|revoked
+    created_at: Mapped[datetime] = mapped_column(default=_now)
+
+
+class SourceManifestEntry(Base):
+    __tablename__ = "source_manifest_entries"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "path_folded", name="uq_manifest_entry_snapshot_path"),
+        UniqueConstraint("snapshot_id", "artifact_id", name="uq_manifest_entry_snapshot_artifact"),
+        Index("ix_manifest_entries_snapshot", "snapshot_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    snapshot_id: Mapped[str] = mapped_column(ForeignKey("registered_revisions.snapshot_id"), nullable=False)
+    application_id: Mapped[str] = mapped_column(String, nullable=False)
+    repository_id: Mapped[str] = mapped_column(String, nullable=False)
+    revision_id: Mapped[str] = mapped_column(ForeignKey("registered_revisions.id"), nullable=False)
+    path: Mapped[str] = mapped_column(String, nullable=False)
+    path_folded: Mapped[str] = mapped_column(String, nullable=False)
+    artifact_id: Mapped[str] = mapped_column(ForeignKey("artifacts.id"), nullable=False)
+    sha256: Mapped[str] = mapped_column(String, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(default=_now)
+
+
+class ScopedArtifactBinding(Base):
+    __tablename__ = "scoped_artifact_bindings"
+    __table_args__ = (
+        UniqueConstraint(
+            "artifact_id",
+            "incident_id",
+            "revision_id",
+            "snapshot_id",
+            name="uq_scoped_artifact_binding",
+        ),
+        Index("ix_scoped_artifact_lookup", "application_id", "incident_id", "artifact_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    artifact_id: Mapped[str] = mapped_column(ForeignKey("artifacts.id"), nullable=False)
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id"), nullable=False)
+    run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    execution_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_id: Mapped[str] = mapped_column(ForeignKey("repositories.id"), nullable=False)
+    revision_id: Mapped[str] = mapped_column(ForeignKey("registered_revisions.id"), nullable=False)
+    snapshot_id: Mapped[str] = mapped_column(String, nullable=False)
+    sha256: Mapped[str] = mapped_column(String, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_type: Mapped[str] = mapped_column(String, nullable=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(default=_now)
+
+
+# ?? Diagnosis Trusted Invocations, Provenance & Human Review ??????????????????
+
+
+class DiagnosisInvocation(Base):
+    __tablename__ = "diagnosis_invocations"
+    __table_args__ = (
+        UniqueConstraint("run_id", "attempt_number", name="uq_diagnosis_invocation_run_attempt"),
+        Index(
+            "uq_current_diagnosis_invocation_per_run",
+            "run_id",
+            unique=True,
+            sqlite_where=text("is_current = 1"),
+            postgresql_where=text("is_current"),
+        ),
+        Index(
+            "uq_accepted_diagnosis_invocation_per_run",
+            "run_id",
+            unique=True,
+            sqlite_where=text("status = 'accepted'"),
+            postgresql_where=text("status = 'accepted'"),
+        ),
+        Index("ix_diagnosis_invocations_incident_run", "incident_id", "run_id"),
+    )
+
+    invocation_id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    execution_id: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("incident_runs.id"), nullable=False)
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id"), nullable=False)
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    repository_id: Mapped[str] = mapped_column(ForeignKey("repositories.id"), nullable=False)
+    revision_id: Mapped[str] = mapped_column(ForeignKey("registered_revisions.id"), nullable=False)
+    repository_revision: Mapped[str] = mapped_column(String, nullable=False)
+    snapshot_id: Mapped[str] = mapped_column(String, nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    worker_kind: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, default="admitted")
+    is_current: Mapped[bool] = mapped_column(Boolean, default=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    cancel_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    superseded_by_invocation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String, nullable=True)
+    deadline_at: Mapped[datetime] = mapped_column(nullable=False)
+    failure_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    accepted_diagnosis_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    accepted_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    admitted_at: Mapped[datetime] = mapped_column(default=_now)
+    updated_at: Mapped[datetime] = mapped_column(default=_now, onupdate=_now)
+
+
+class DiagnosisProvenance(Base):
+    __tablename__ = "diagnosis_provenances"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    diagnosis_id: Mapped[str] = mapped_column(ForeignKey("diagnoses.id"), nullable=False, unique=True)
+    invocation_id: Mapped[str] = mapped_column(
+        ForeignKey("diagnosis_invocations.invocation_id"), nullable=False, unique=True
+    )
+    execution_id: Mapped[str] = mapped_column(String, nullable=False)
+    run_id: Mapped[str] = mapped_column(String, nullable=False)
+    incident_id: Mapped[str] = mapped_column(String, nullable=False)
+    application_id: Mapped[str] = mapped_column(String, nullable=False)
+    repository_id: Mapped[str] = mapped_column(String, nullable=False)
+    revision_id: Mapped[str] = mapped_column(String, nullable=False)
+    repository_revision: Mapped[str] = mapped_column(String, nullable=False)
+    snapshot_id: Mapped[str] = mapped_column(String, nullable=False)
+    manifest_artifact_id: Mapped[str] = mapped_column(String, nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(String, nullable=False)
+    provider: Mapped[str] = mapped_column(String, default="")
+    used_test_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
+    query_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    embedding_profile: Mapped[str | None] = mapped_column(String, nullable=True)
+    retrieval_status: Mapped[str | None] = mapped_column(String, nullable=True)
+    retrieval_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    semantic_used: Mapped[bool] = mapped_column(Boolean, default=False)
+    hypotheses_json: Mapped[str] = mapped_column(Text, default="[]")
+    facts_json: Mapped[str] = mapped_column(Text, default="[]")
+    citations_json: Mapped[str] = mapped_column(Text, default="[]")
+    quality_issues_json: Mapped[str] = mapped_column(Text, default="[]")
+    verified_evidence_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    result_sha256: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(default=_now)
+
+
+class DiagnosisReviewDecision(Base):
+    __tablename__ = "diagnosis_review_decisions"
+    __table_args__ = (
+        Index(
+            "uq_final_diagnosis_review_per_diagnosis",
+            "diagnosis_id",
+            unique=True,
+            sqlite_where=text("is_final = 1"),
+            postgresql_where=text("is_final"),
+        ),
+        Index("ix_diagnosis_review_incident_run", "incident_id", "run_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id"), nullable=False)
+    run_id: Mapped[str] = mapped_column(ForeignKey("incident_runs.id"), nullable=False)
+    diagnosis_id: Mapped[str] = mapped_column(ForeignKey("diagnoses.id"), nullable=False)
+    repository_revision: Mapped[str] = mapped_column(String, nullable=False)
+    diagnosis_sha256: Mapped[str] = mapped_column(String, nullable=False)
+    decision: Mapped[str] = mapped_column(String, nullable=False)  # approve|reject|request_review
+    actor_id: Mapped[str] = mapped_column(String, nullable=False)
+    actor_role: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_final: Mapped[bool] = mapped_column(Boolean, default=False)
+    decided_at: Mapped[datetime] = mapped_column(default=_now)

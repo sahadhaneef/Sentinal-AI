@@ -1,11 +1,17 @@
 """Agent protocol definitions and registry."""
+
 from __future__ import annotations
 
+import importlib
+import inspect
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..diagnosis.worker import TrustedDiagnosisWorker
 
 
 class AgentStatus(str, Enum):
@@ -97,6 +103,7 @@ class AgentProtocol(ABC):
 # These are clearly-labeled development stubs behind the agent interfaces.
 # They are NOT functioning AI agents. Each team member should replace their
 # stub with a real implementation.
+
 
 class _StubAgent(AgentProtocol):
     """Base stub ? returns placeholder data with an honest stub label."""
@@ -289,6 +296,7 @@ class ReportingAgentStub(_StubAgent):
 
 # ?? Registry ??????????????????????????????????????????????????????????????????
 
+
 class AgentRegistry:
     """Central registry and dispatcher for all agents."""
 
@@ -310,6 +318,32 @@ class AgentRegistry:
         """Replace stub with a real implementation."""
         self._agents[agent.agent_type] = agent
 
+    def register_diagnosis_worker(
+        self,
+        worker: TrustedDiagnosisWorker | AgentProtocol,
+        *,
+        name: str = "Diagnosis Agent",
+        owner: str = "Sahad",
+    ) -> AgentProtocol:
+        """Register a real non-stub Diagnosis worker with Manager's registry."""
+        if isinstance(worker, AgentProtocol):
+            if getattr(worker, "is_stub", False):
+                raise ValueError("Cannot register a stub agent as a real Diagnosis worker.")
+            if worker.agent_type != AgentType.DIAGNOSIS:
+                raise ValueError("Registered Diagnosis worker must have agent_type=DIAGNOSIS.")
+            agent = worker
+        else:
+            from ..diagnosis.worker import RegisteredDiagnosisAgent
+
+            agent = RegisteredDiagnosisAgent(worker, name=name, owner=owner)
+        self._agents[AgentType.DIAGNOSIS] = agent
+        return agent
+
+    def has_real_diagnosis_worker(self) -> bool:
+        """Return True only when a non-stub Diagnosis implementation is registered."""
+        agent = self._agents.get(AgentType.DIAGNOSIS)
+        return agent is not None and not getattr(agent, "is_stub", False)
+
     def get(self, agent_type: AgentType) -> AgentProtocol:
         return self._agents[agent_type]
 
@@ -319,6 +353,24 @@ class AgentRegistry:
     async def dispatch(self, agent_type: AgentType, inp: AgentInput) -> AgentOutput:
         agent = self.get(agent_type)
         return await agent.execute(inp)
+
+
+def configure_diagnosis_worker_from_settings(registry: AgentRegistry | None = None) -> AgentProtocol | None:
+    """Load and register a configured real Diagnosis worker entrypoint if specified."""
+    from ..core.config import get_settings
+
+    settings = get_settings()
+    entrypoint = (settings.diagnosis_worker_entrypoint or "").strip()
+    if not entrypoint:
+        return None
+    if ":" not in entrypoint:
+        raise ValueError("diagnosis_worker_entrypoint must use 'module.path:factory_or_worker' format.")
+    module_name, attr_name = entrypoint.split(":", 1)
+    module = importlib.import_module(module_name)
+    target = getattr(module, attr_name)
+    worker = target() if inspect.isclass(target) or (callable(target) and not hasattr(target, "diagnose")) else target
+    reg = registry or get_registry()
+    return reg.register_diagnosis_worker(worker)
 
 
 # Singleton registry

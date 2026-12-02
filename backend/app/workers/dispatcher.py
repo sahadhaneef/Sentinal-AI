@@ -4,6 +4,7 @@ Coordinates background execution of workflow stages with persistent WorkflowJob
 records, atomic task claiming, worker leases, cancellation, bounded retries,
 and process-restart recovery. Never relies exclusively on in-memory state.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -177,18 +178,27 @@ class WorkflowDispatcher:
                 return {"status": "cancelled", "incident_id": incident_id}
 
             if run.state in ("detected", "diagnosing"):
-                diag_res = await manager.run_diagnosis_stage(incident_id)
-                if diag_res.get("status") in ("manual_review", "error", "timed_out"):
+                diag_res = await manager.run_diagnosis_stage(
+                    incident_id,
+                    lease_owner=self.worker_id,
+                    job_id=job.id,
+                )
+                await session.refresh(run)
+                if (
+                    diag_res.get("status")
+                    in ("awaiting_diagnosis_review", "manual_review", "error", "timed_out", "cancelled")
+                    or run.state == "awaiting_diagnosis_review"
+                ):
                     await self._finish_job(session, job.id, "completed")
                     return diag_res
 
-            # Stage 2 & 3: Repair -> Testing loop (bounded by max_candidate_revisions)
+            # Stage 2 & 3: Repair -> Testing loop (only after human diagnosis approval)
             while True:
                 if not await self.renew_lease(session, job.id):
                     return {"status": "cancelled", "incident_id": incident_id}
 
                 await session.refresh(run)
-                if run.state in ("generating_patch", "revision_requested"):
+                if run.state in ("diagnosis_approved", "generating_patch", "revision_requested"):
                     repair_res = await manager.run_repair_stage(incident_id)
                     if repair_res.get("status") in ("unresolved", "manual_review", "error", "timed_out"):
                         await self._finish_job(session, job.id, "completed")
@@ -217,9 +227,7 @@ class WorkflowDispatcher:
             await self._handle_job_failure(session, job, str(exc))
             return {"status": "failed", "incident_id": incident_id, "error": str(exc)}
 
-    async def _finish_job(
-        self, session: AsyncSession, job_id: str, status: str, error: str | None = None
-    ) -> None:
+    async def _finish_job(self, session: AsyncSession, job_id: str, status: str, error: str | None = None) -> None:
         now = datetime.now(UTC)
         await session.execute(
             update(WorkflowJob)

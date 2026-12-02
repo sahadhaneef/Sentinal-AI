@@ -26,6 +26,7 @@ _WINDOWS_RESERVED_NAMES = {
     "nul",
     *(f"com{number}" for number in range(1, 10)),
     *(f"lpt{number}" for number in range(1, 10)),
+    *(f"{device}{digit}" for device in ("com", "lpt") for digit in "¹²³"),
 }
 
 
@@ -287,6 +288,7 @@ def validate_manifest_path(value: str) -> str:
         or value != value.strip()
         or "\\" in value
         or "\x00" in value
+        or any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
         or unicodedata.normalize("NFC", value) != value
     ):
         raise ValueError("path must be canonical, NFC-normalized POSIX text")
@@ -315,7 +317,7 @@ def parse_source_manifest(content: bytes) -> SourceManifest:
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"invalid JSON constant: {value}")),
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("manifest must be valid UTF-8 JSON") from exc
     return SourceManifest.model_validate(payload)
 

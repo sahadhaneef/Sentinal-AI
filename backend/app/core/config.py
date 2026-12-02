@@ -1,4 +1,5 @@
 """Sentinel AI Backend ? Core Configuration."""
+
 from __future__ import annotations
 
 from functools import lru_cache
@@ -9,6 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 BASE_DIR = Path(__file__).resolve().parents[2]
 DB_PATH = (BASE_DIR / "sentinel.db").as_posix()
 WORKSPACE_PATH = (BASE_DIR / "demo_app" / "workspace").as_posix()
+ARTIFACT_STORE_PATH = (BASE_DIR / "artifact_store").as_posix()
 
 
 class Settings(BaseSettings):
@@ -23,10 +25,14 @@ class Settings(BaseSettings):
 
     demo_app_id: str = "app_demo"
     demo_workspace_path: str = WORKSPACE_PATH
+    artifact_store_path: str = ARTIFACT_STORE_PATH
 
     llm_provider: str = "stub"
+    diagnosis_worker_entrypoint: str | None = None
+    require_trusted_diagnosis: bool = False
 
     agent_timeout_seconds: int = 120
+    diagnosis_stage_timeout_seconds: int = 120
     max_candidate_revisions: int = 2
     monitoring_interval_seconds: int = 5
 

@@ -1,4 +1,5 @@
 """Incidents endpoints ? full CRUD, filtering, pagination, workflow triggers."""
+
 from __future__ import annotations
 
 import json
@@ -13,6 +14,7 @@ from ...db.models import (
     ApplicationAttempt,
     ApprovalDecision,
     Diagnosis,
+    DiagnosisReviewDecision,
     Incident,
     IncidentEvent,
     IncidentReport,
@@ -28,6 +30,8 @@ from ...schemas.common import (
     CheckOut,
     DecisionOut,
     DiagnosisOut,
+    DiagnosisReviewOut,
+    DiagnosisReviewRequest,
     EventOut,
     EvidenceOut,
     IncidentCreate,
@@ -45,10 +49,31 @@ from ...services.manager import ManagerAgent
 router = APIRouter(tags=["incidents"])
 
 CLOSED_STATES = {"resolved", "rejected", "unresolved", "reported"}
-OPEN_STATES = {"detected", "diagnosing", "generating_patch", "validating",
-               "revision_requested", "awaiting_approval", "approved",
-               "applying", "verifying", "restoring", "manual_review", "error"}
-ACTIVE_STATES = {"applying", "verifying", "validating", "diagnosing", "generating_patch"}
+OPEN_STATES = {
+    "detected",
+    "diagnosing",
+    "awaiting_diagnosis_review",
+    "diagnosis_approved",
+    "generating_patch",
+    "validating",
+    "revision_requested",
+    "awaiting_approval",
+    "approved",
+    "applying",
+    "verifying",
+    "restoring",
+    "manual_review",
+    "error",
+}
+ACTIVE_STATES = {
+    "applying",
+    "verifying",
+    "validating",
+    "diagnosing",
+    "awaiting_diagnosis_review",
+    "diagnosis_approved",
+    "generating_patch",
+}
 
 
 def _to_incident_out(inc: Incident) -> IncidentOut:
@@ -69,19 +94,17 @@ def _to_incident_out(inc: Incident) -> IncidentOut:
     )
 
 
-async def _build_incident_detail(
-    inc: Incident, db: AsyncSession, actor_id: str
-) -> IncidentDetailOut:
+async def _build_incident_detail(inc: Incident, db: AsyncSession, actor_id: str) -> IncidentDetailOut:
     """Build a full IncidentDetail with all nested objects."""
     # Latest diagnosis
     latest_diag = await db.scalar(
-        select(Diagnosis).where(Diagnosis.incident_id == inc.id)
-        .order_by(Diagnosis.created_at.desc())
+        select(Diagnosis).where(Diagnosis.incident_id == inc.id).order_by(Diagnosis.created_at.desc())
     )
     diagnosis_out = None
     if latest_diag:
         evidence = json.loads(latest_diag.evidence_json)
         diagnosis_out = DiagnosisOut(
+            id=latest_diag.id,
             incident_id=inc.id,
             run_id=latest_diag.run_id,
             status=latest_diag.status,
@@ -90,35 +113,65 @@ async def _build_incident_detail(
             uncertainty=latest_diag.uncertainty,
             suggested_direction=latest_diag.suggested_direction,
             evidence=[EvidenceOut(**e) for e in evidence],
+            repository_revision=latest_diag.repository_revision,
+            diagnosis_sha256=latest_diag.result_sha256,
+            review_status=latest_diag.review_status,
         )
 
+    latest_diagnosis_review = None
+    if latest_diag is not None:
+        latest_review = await db.scalar(
+            select(DiagnosisReviewDecision)
+            .where(DiagnosisReviewDecision.diagnosis_id == latest_diag.id)
+            .order_by(DiagnosisReviewDecision.decided_at.desc())
+        )
+        if latest_review:
+            latest_diagnosis_review = DiagnosisReviewOut(
+                id=latest_review.id,
+                incident_id=latest_review.incident_id,
+                run_id=latest_review.run_id,
+                diagnosis_id=latest_review.diagnosis_id,
+                repository_revision=latest_review.repository_revision,
+                diagnosis_sha256=latest_review.diagnosis_sha256,
+                decision=latest_review.decision,
+                actor_id=latest_review.actor_id,
+                actor_role=latest_review.actor_role,
+                reason=latest_review.reason,
+                decided_at=latest_review.decided_at,
+                incident_status=inc.status,
+            )
+
     # All patches
-    candidates = (await db.scalars(
-        select(PatchCandidate).where(PatchCandidate.incident_id == inc.id)
-        .order_by(PatchCandidate.version)
-    )).all()
+    candidates = (
+        await db.scalars(
+            select(PatchCandidate).where(PatchCandidate.incident_id == inc.id).order_by(PatchCandidate.version)
+        )
+    ).all()
     patches_out = []
     for c in candidates:
-        patches_out.append(PatchOut(
-            id=c.id,
-            incident_id=inc.id,
-            run_id=c.run_id,
-            version=c.version,
-            base_revision=c.base_revision,
-            patch_hash=c.patch_hash,
-            changed_files=json.loads(c.changed_files_json),
-            rationale=c.rationale,
-            diff_artifact_id=c.diff_artifact_id or "",
-            status=c.status,
-            diff=c.diff_content,
-        ))
+        patches_out.append(
+            PatchOut(
+                id=c.id,
+                incident_id=inc.id,
+                run_id=c.run_id,
+                version=c.version,
+                base_revision=c.base_revision,
+                patch_hash=c.patch_hash,
+                changed_files=json.loads(c.changed_files_json),
+                rationale=c.rationale,
+                diff_artifact_id=c.diff_artifact_id or "",
+                status=c.status,
+                diff=c.diff_content,
+            )
+        )
 
     # Latest validation
     validation_out = None
     if candidates:
         latest_candidate = candidates[-1]
         latest_val = await db.scalar(
-            select(ValidationResult).where(ValidationResult.candidate_id == latest_candidate.id)
+            select(ValidationResult)
+            .where(ValidationResult.candidate_id == latest_candidate.id)
             .order_by(ValidationResult.created_at.desc())
         )
         if latest_val:
@@ -135,7 +188,8 @@ async def _build_incident_detail(
     # Latest approval decision
     decision_out = None
     latest_decision = await db.scalar(
-        select(ApprovalDecision).where(ApprovalDecision.incident_id == inc.id)
+        select(ApprovalDecision)
+        .where(ApprovalDecision.incident_id == inc.id)
         .order_by(ApprovalDecision.decided_at.desc())
     )
     if latest_decision:
@@ -156,7 +210,8 @@ async def _build_incident_detail(
     if candidates:
         latest_candidate = candidates[-1]
         latest_attempt = await db.scalar(
-            select(ApplicationAttempt).where(ApplicationAttempt.candidate_id == latest_candidate.id)
+            select(ApplicationAttempt)
+            .where(ApplicationAttempt.candidate_id == latest_candidate.id)
             .order_by(ApplicationAttempt.applied_at.desc())
         )
         if latest_attempt:
@@ -174,9 +229,7 @@ async def _build_incident_detail(
     # Verification
     verification_out = None
     if attempt_out:
-        latest_attempt = await db.scalar(
-            select(ApplicationAttempt).where(ApplicationAttempt.id == attempt_out.id)
-        )
+        latest_attempt = await db.scalar(select(ApplicationAttempt).where(ApplicationAttempt.id == attempt_out.id))
         if latest_attempt:
             latest_ver = await db.scalar(
                 select(VerificationResult)
@@ -199,8 +252,7 @@ async def _build_incident_detail(
     # Report
     report_out = None
     latest_report = await db.scalar(
-        select(IncidentReport).where(IncidentReport.incident_id == inc.id)
-        .order_by(IncidentReport.version.desc())
+        select(IncidentReport).where(IncidentReport.incident_id == inc.id).order_by(IncidentReport.version.desc())
     )
     if latest_report:
         summary_data = json.loads(latest_report.summary_json)
@@ -216,8 +268,10 @@ async def _build_incident_detail(
         )
 
     # Permission flags ? derived from status and actor
-    can_approve = inc.status == "awaiting_approval" and bool(candidates) and (
-        candidates[-1].status == "validated" if candidates else False
+    can_approve = (
+        inc.status == "awaiting_approval"
+        and bool(candidates)
+        and (candidates[-1].status == "validated" if candidates else False)
     )
     can_reject = inc.status == "awaiting_approval"
     can_apply = (
@@ -256,6 +310,13 @@ async def _build_incident_detail(
         can_reject=can_reject,
         can_apply=can_apply,
         permission_reason=perm_reason,
+        diagnosis_review=latest_diagnosis_review,
+        can_review_diagnosis=(
+            inc.status == "awaiting_diagnosis_review"
+            and latest_diag is not None
+            and latest_diag.status == "completed"
+            and latest_diag.review_status == "pending_review"
+        ),
     )
 
 
@@ -303,6 +364,7 @@ async def list_incidents(
         q = q.where(Incident.status.in_(list(CLOSED_STATES)))
     elif scope == "candidates":
         from ...db.models import PatchCandidate as PC
+
         incident_ids_with_patches = select(PC.incident_id).distinct()
         q = q.where(Incident.id.in_(incident_ids_with_patches))
     elif scope == "pending":
@@ -316,11 +378,13 @@ async def list_incidents(
     if application_id:
         q = q.where(Incident.application_id == application_id)
     if search:
-        q = q.where(or_(
-            Incident.id.ilike(f"%{search}%"),
-            Incident.error_type.ilike(f"%{search}%"),
-            Incident.message.ilike(f"%{search}%"),
-        ))
+        q = q.where(
+            or_(
+                Incident.id.ilike(f"%{search}%"),
+                Incident.error_type.ilike(f"%{search}%"),
+                Incident.message.ilike(f"%{search}%"),
+            )
+        )
 
     # Sorting
     if sort == "detected_asc":
@@ -374,14 +438,16 @@ async def create_incident(
         message=body.message,
         source_log=body.source_log,
         repository_revision=body.repository_revision,
+        repository_id=body.repository_id,
+        revision_id=body.revision_id,
+        snapshot_id=body.snapshot_id,
+        source_log_artifact_id=body.source_log_artifact_id,
     )
     return ApiResponse(data=_to_incident_out(incident), meta=Meta(request_id=request_id))
 
 
 @router.get("/incidents/{incident_id}", response_model=ApiResponse[IncidentDetailOut])
-async def get_incident(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def get_incident(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     request_id = getattr(request.state, "request_id", "")
     actor = get_current_actor(request)
     inc = await db.scalar(select(Incident).where(Incident.id == incident_id))
@@ -392,37 +458,36 @@ async def get_incident(
 
 
 @router.get("/incidents/{incident_id}/events", response_model=ApiResponse[list[EventOut]])
-async def get_incident_events(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def get_incident_events(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     request_id = getattr(request.state, "request_id", "")
     inc = await db.scalar(select(Incident).where(Incident.id == incident_id))
     if not inc:
         raise NotFoundError("Incident")
-    events = (await db.scalars(
-        select(IncidentEvent)
-        .where(IncidentEvent.incident_id == incident_id)
-        .order_by(IncidentEvent.occurred_at)
-    )).all()
+    events = (
+        await db.scalars(
+            select(IncidentEvent).where(IncidentEvent.incident_id == incident_id).order_by(IncidentEvent.occurred_at)
+        )
+    ).all()
     return ApiResponse(
-        data=[EventOut(
-            id=e.id,
-            incident_id=e.incident_id,
-            run_id=e.run_id,
-            event_type=e.event_type,
-            actor_type=e.actor_type,
-            actor_id=e.actor_id,
-            payload=json.loads(e.payload_json),
-            occurred_at=e.occurred_at,
-        ) for e in events],
+        data=[
+            EventOut(
+                id=e.id,
+                incident_id=e.incident_id,
+                run_id=e.run_id,
+                event_type=e.event_type,
+                actor_type=e.actor_type,
+                actor_id=e.actor_id,
+                payload=json.loads(e.payload_json),
+                occurred_at=e.occurred_at,
+            )
+            for e in events
+        ],
         meta=Meta(request_id=request_id),
     )
 
 
 @router.post("/incidents/{incident_id}/runs", response_model=ApiResponse[dict])
-async def start_run(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def start_run(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     verify_csrf(request)
     actor = require_actor(request)
     request_id = getattr(request.state, "request_id", "")
@@ -436,26 +501,30 @@ async def start_run(
 
 
 @router.get("/incidents/{incident_id}/runs", response_model=ApiResponse[list[dict]])
-async def list_runs(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def list_runs(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     request_id = getattr(request.state, "request_id", "")
-    runs = (await db.scalars(
-        select(IncidentRun).where(IncidentRun.incident_id == incident_id)
-        .order_by(IncidentRun.started_at)
-    )).all()
+    runs = (
+        await db.scalars(
+            select(IncidentRun).where(IncidentRun.incident_id == incident_id).order_by(IncidentRun.started_at)
+        )
+    ).all()
     return ApiResponse(
-        data=[{"id": r.id, "state": r.state, "attempt": r.attempt,
-               "started_at": r.started_at.isoformat(), "finished_at": r.finished_at.isoformat() if r.finished_at else None}
-              for r in runs],
+        data=[
+            {
+                "id": r.id,
+                "state": r.state,
+                "attempt": r.attempt,
+                "started_at": r.started_at.isoformat(),
+                "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+            }
+            for r in runs
+        ],
         meta=Meta(request_id=request_id),
     )
 
 
 @router.post("/incidents/{incident_id}/workflow/diagnose", response_model=ApiResponse[dict])
-async def trigger_diagnosis(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def trigger_diagnosis(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Trigger the diagnosis stage for an incident."""
     verify_csrf(request)
     require_actor(request)
@@ -466,9 +535,7 @@ async def trigger_diagnosis(
 
 
 @router.post("/incidents/{incident_id}/workflow/repair", response_model=ApiResponse[dict])
-async def trigger_repair(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def trigger_repair(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Trigger the repair stage for an incident."""
     verify_csrf(request)
     require_actor(request)
@@ -478,10 +545,52 @@ async def trigger_repair(
     return ApiResponse(data=result, meta=Meta(request_id=request_id))
 
 
-@router.post("/incidents/{incident_id}/workflow/test", response_model=ApiResponse[dict])
-async def trigger_testing(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
+@router.post("/incidents/{incident_id}/diagnosis/review", response_model=ApiResponse[DiagnosisReviewOut])
+async def review_diagnosis(
+    incident_id: str,
+    body: DiagnosisReviewRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
 ):
+    """Record a reviewer decision tied to the exact diagnosis and immutable revision."""
+    verify_csrf(request)
+    from ...core.security import require_permission
+
+    actor = require_permission(request, "diagnosis:review")
+    request_id = getattr(request.state, "request_id", "")
+    result = await ManagerAgent(db).review_diagnosis(
+        incident_id=incident_id,
+        diagnosis_id=body.diagnosis_id,
+        run_id=body.run_id,
+        repository_revision=body.repository_revision,
+        diagnosis_sha256=body.diagnosis_sha256,
+        decision=body.decision,
+        actor_id=actor.actor_id,
+        actor_role=actor.role,
+        reason=body.reason,
+    )
+    incident = await db.get(Incident, incident_id)
+    return ApiResponse(
+        data=DiagnosisReviewOut(
+            id=result.id,
+            incident_id=result.incident_id,
+            run_id=result.run_id,
+            diagnosis_id=result.diagnosis_id,
+            repository_revision=result.repository_revision,
+            diagnosis_sha256=result.diagnosis_sha256,
+            decision=result.decision,
+            actor_id=result.actor_id,
+            actor_role=result.actor_role,
+            reason=result.reason,
+            decided_at=result.decided_at,
+            incident_status=incident.status if incident else None,
+        ),
+        meta=Meta(request_id=request_id),
+    )
+
+
+@router.post("/incidents/{incident_id}/workflow/test", response_model=ApiResponse[dict])
+async def trigger_testing(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Trigger the testing stage for an incident."""
     verify_csrf(request)
     require_actor(request)
@@ -492,9 +601,7 @@ async def trigger_testing(
 
 
 @router.post("/incidents/{incident_id}/workflow/run-all", response_model=ApiResponse[dict])
-async def run_full_workflow(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def run_full_workflow(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Run the full automated workflow (diagnose -> repair -> test) for an incident."""
     verify_csrf(request)
     actor = require_actor(request)
@@ -506,7 +613,7 @@ async def run_full_workflow(
 
     # Run automated stages
     diag_result = await manager.run_diagnosis_stage(incident_id)
-    if diag_result.get("status") in {"manual_review", "error", "timed_out"}:
+    if diag_result.get("status") in {"awaiting_diagnosis_review", "manual_review", "error", "timed_out", "cancelled"}:
         return ApiResponse(data=diag_result, meta=Meta(request_id=request_id))
 
     repair_result = await manager.run_repair_stage(incident_id)
@@ -518,14 +625,13 @@ async def run_full_workflow(
 
 
 @router.post("/incidents/{incident_id}/workflow/cancel", response_model=ApiResponse[dict])
-async def cancel_workflow(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def cancel_workflow(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Cancel an active workflow run and any queued/running dispatcher jobs."""
     verify_csrf(request)
     actor = require_actor(request)
     request_id = getattr(request.state, "request_id", "")
     from ...workers.dispatcher import get_dispatcher
+
     dispatcher = get_dispatcher()
     await dispatcher.cancel_job(db, incident_id, reason=f"Cancelled by {actor}.")
     manager = ManagerAgent(db)
@@ -534,63 +640,70 @@ async def cancel_workflow(
 
 
 @router.get("/incidents/{incident_id}/diagnosis", response_model=ApiResponse[dict])
-async def get_diagnosis(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def get_diagnosis(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     request_id = getattr(request.state, "request_id", "")
     from ...db.models import Diagnosis
+
     diag = await db.scalar(
-        select(Diagnosis).where(Diagnosis.incident_id == incident_id)
-        .order_by(Diagnosis.created_at.desc())
+        select(Diagnosis).where(Diagnosis.incident_id == incident_id).order_by(Diagnosis.created_at.desc())
     )
     if not diag:
         raise NotFoundError("Diagnosis")
-    return ApiResponse(data={
-        "incident_id": incident_id,
-        "run_id": diag.run_id,
-        "status": diag.status,
-        "hypothesis": diag.hypothesis,
-        "confidence_label": diag.confidence_label,
-        "uncertainty": diag.uncertainty,
-        "suggested_direction": diag.suggested_direction,
-        "evidence": json.loads(diag.evidence_json),
-    }, meta=Meta(request_id=request_id))
+    return ApiResponse(
+        data={
+            "incident_id": incident_id,
+            "run_id": diag.run_id,
+            "status": diag.status,
+            "hypothesis": diag.hypothesis,
+            "confidence_label": diag.confidence_label,
+            "uncertainty": diag.uncertainty,
+            "suggested_direction": diag.suggested_direction,
+            "evidence": json.loads(diag.evidence_json),
+        },
+        meta=Meta(request_id=request_id),
+    )
 
 
 @router.get("/incidents/{incident_id}/patches", response_model=ApiResponse[list[PatchOut]])
-async def list_patches_for_incident(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def list_patches_for_incident(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     request_id = getattr(request.state, "request_id", "")
     inc = await db.scalar(select(Incident).where(Incident.id == incident_id))
     if not inc:
         raise NotFoundError("Incident")
-    candidates = (await db.scalars(
-        select(PatchCandidate).where(PatchCandidate.incident_id == incident_id)
-        .order_by(PatchCandidate.version)
-    )).all()
+    candidates = (
+        await db.scalars(
+            select(PatchCandidate).where(PatchCandidate.incident_id == incident_id).order_by(PatchCandidate.version)
+        )
+    ).all()
     return ApiResponse(
-        data=[PatchOut(
-            id=c.id, incident_id=incident_id, run_id=c.run_id, version=c.version,
-            base_revision=c.base_revision, patch_hash=c.patch_hash,
-            changed_files=json.loads(c.changed_files_json), rationale=c.rationale,
-            diff_artifact_id=c.diff_artifact_id or "", status=c.status, diff=c.diff_content,
-        ) for c in candidates],
+        data=[
+            PatchOut(
+                id=c.id,
+                incident_id=incident_id,
+                run_id=c.run_id,
+                version=c.version,
+                base_revision=c.base_revision,
+                patch_hash=c.patch_hash,
+                changed_files=json.loads(c.changed_files_json),
+                rationale=c.rationale,
+                diff_artifact_id=c.diff_artifact_id or "",
+                status=c.status,
+                diff=c.diff_content,
+            )
+            for c in candidates
+        ],
         meta=Meta(request_id=request_id),
     )
 
 
 @router.get("/incidents/{incident_id}/report", response_model=ApiResponse[ReportOut])
-async def get_incident_report(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def get_incident_report(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     request_id = getattr(request.state, "request_id", "")
     inc = await db.scalar(select(Incident).where(Incident.id == incident_id))
     if not inc:
         raise NotFoundError("Incident")
     report = await db.scalar(
-        select(IncidentReport).where(IncidentReport.incident_id == incident_id)
-        .order_by(IncidentReport.version.desc())
+        select(IncidentReport).where(IncidentReport.incident_id == incident_id).order_by(IncidentReport.version.desc())
     )
     if not report:
         raise NotFoundError("IncidentReport")
@@ -611,44 +724,46 @@ async def get_incident_report(
 
 
 @router.get("/incidents/{incident_id}/reports", response_model=ApiResponse[list[ReportOut]])
-async def list_incident_reports(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def list_incident_reports(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     request_id = getattr(request.state, "request_id", "")
-    reports = (await db.scalars(
-        select(IncidentReport).where(IncidentReport.incident_id == incident_id)
-        .order_by(IncidentReport.version)
-    )).all()
+    reports = (
+        await db.scalars(
+            select(IncidentReport).where(IncidentReport.incident_id == incident_id).order_by(IncidentReport.version)
+        )
+    ).all()
     result = []
     for r in reports:
         summary_data = json.loads(r.summary_json)
-        result.append(ReportOut(
-            id=r.id, incident_id=incident_id, version=r.version, outcome=r.outcome,
-            report_artifact_id=r.report_artifact_id,
-            summary=summary_data.get("summary", ""),
-            limitations=summary_data.get("limitations", []),
-            generated_at=r.generated_at,
-        ))
+        result.append(
+            ReportOut(
+                id=r.id,
+                incident_id=incident_id,
+                version=r.version,
+                outcome=r.outcome,
+                report_artifact_id=r.report_artifact_id,
+                summary=summary_data.get("summary", ""),
+                limitations=summary_data.get("limitations", []),
+                generated_at=r.generated_at,
+            )
+        )
     return ApiResponse(data=result, meta=Meta(request_id=request_id))
 
 
 @router.get("/incidents/{incident_id}/verification", response_model=ApiResponse[VerificationOut])
-async def get_verification(
-    incident_id: str, request: Request, db: AsyncSession = Depends(get_db)
-):
+async def get_verification(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     request_id = getattr(request.state, "request_id", "")
     inc = await db.scalar(select(Incident).where(Incident.id == incident_id))
     if not inc:
         raise NotFoundError("Incident")
     # Get latest application attempt for this incident's candidates
     latest_candidate = await db.scalar(
-        select(PatchCandidate).where(PatchCandidate.incident_id == incident_id)
-        .order_by(PatchCandidate.version.desc())
+        select(PatchCandidate).where(PatchCandidate.incident_id == incident_id).order_by(PatchCandidate.version.desc())
     )
     if not latest_candidate:
         raise NotFoundError("ApplicationAttempt")
     latest_attempt = await db.scalar(
-        select(ApplicationAttempt).where(ApplicationAttempt.candidate_id == latest_candidate.id)
+        select(ApplicationAttempt)
+        .where(ApplicationAttempt.candidate_id == latest_candidate.id)
         .order_by(ApplicationAttempt.applied_at.desc())
     )
     if not latest_attempt:
