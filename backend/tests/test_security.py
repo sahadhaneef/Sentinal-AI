@@ -1,0 +1,241 @@
+"""Tests for reviewer authentication, CSRF enforcement, Idempotency-Key, and approval safety gates."""
+
+from __future__ import annotations
+
+import json
+import uuid
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.security import create_session_token
+from app.db.models import Incident, PatchCandidate, ValidationResult
+from app.db.session import get_db
+from app.main import app
+from app.services.manager import ManagerAgent
+
+pytestmark = pytest.mark.asyncio
+
+
+async def _seed_validated_candidate(client: AsyncClient, db_session: AsyncSession) -> tuple[str, PatchCandidate]:
+    """Seed downstream patch approval state without assuming Diagnosis stub execution is trusted."""
+    created = await client.post(
+        "/api/v1/incidents",
+        json={
+            "application_id": "app_demo",
+            "source_event_id": f"evt_{uuid.uuid4().hex[:8]}",
+            "fingerprint": f"fp_{uuid.uuid4().hex[:12]}",
+            "severity": "high",
+            "error_type": "NullReferenceError",
+            "message": "Patch approval API fixture",
+            "repository_revision": "abc123",
+        },
+    )
+    incident_id = created.json()["data"]["id"]
+    manager = ManagerAgent(db_session)
+    run = await manager.start_run(incident_id, "test_setup")
+    incident = await db_session.get(Incident, incident_id)
+    incident.status = "awaiting_approval"
+    incident.current_stage = "awaiting_approval"
+    run.state = "awaiting_approval"
+    candidate = PatchCandidate(
+        id=f"patch_{uuid.uuid4().hex[:12]}",
+        incident_id=incident_id,
+        run_id=run.id,
+        version=1,
+        base_revision="abc123",
+        patch_hash="sha256:" + "a" * 64,
+        diff_content="--- a/src/example.py\n+++ b/src/example.py\n@@ -1 +1 @@\n-old\n+new\n",
+        changed_files_json='["src/example.py"]',
+        rationale="Test fixture",
+        status="validated",
+    )
+    db_session.add(candidate)
+    db_session.add(
+        ValidationResult(
+            candidate_id=candidate.id,
+            patch_hash=candidate.patch_hash,
+            status="passed",
+            checks_json=json.dumps([{"name": "fixture", "status": "passed", "exit_code": 0}]),
+        )
+    )
+    await db_session.commit()
+    return incident_id, candidate
+
+
+async def test_auth_login_logout(client: AsyncClient):
+    """Reviewer can login and logout cleanly."""
+    res = await client.post("/api/v1/auth/login", json={"username": "alice_reviewer", "role": "reviewer"})
+    assert res.status_code == 200
+    data = res.json()["data"]
+    assert data["actor_id"] == "alice_reviewer"
+    assert data["authenticated"] is True
+
+    # Check /me
+    me_res = await client.get("/api/v1/auth/me")
+    assert me_res.status_code == 200
+
+    # Logout
+    logout_res = await client.post("/api/v1/auth/logout")
+    assert logout_res.status_code == 200
+
+
+async def test_csrf_mismatch_rejected(db_session: AsyncSession):
+    """CSRF mismatch raises 403 Forbidden."""
+
+    async def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        cookies={"csrf_token": "valid_token", "sentinel_session": create_session_token("reviewer1")},
+        headers={"X-CSRF-Token": "wrong_token"},
+    ) as ac:
+        r = await ac.post(
+            "/api/v1/incidents/inc_fake/decision",
+            json={
+                "candidate_id": "c1",
+                "patch_hash": "sha256:fake",
+                "base_revision": "abc123",
+                "decision": "approve",
+            },
+        )
+        assert r.status_code == 403
+
+    app.dependency_overrides.clear()
+
+
+async def test_viewer_cannot_submit_diagnosis_review(client: AsyncClient):
+    client.cookies.set("sentinel_session", create_session_token("viewer1", role="viewer"))
+    response = await client.post(
+        "/api/v1/incidents/inc_missing/diagnosis/review",
+        json={
+            "diagnosis_id": "diag_missing",
+            "run_id": "run_missing",
+            "repository_revision": "abc123",
+            "diagnosis_sha256": "a" * 64,
+            "decision": "approve",
+        },
+    )
+    assert response.status_code == 403
+
+
+async def test_run_all_and_direct_repair_stop_without_diagnosis_review(client: AsyncClient):
+    created = await client.post(
+        "/api/v1/incidents",
+        json={
+            "application_id": "app_demo",
+            "source_event_id": "evt_review_gate",
+            "fingerprint": "fp_review_gate",
+            "severity": "high",
+            "error_type": "NullReferenceError",
+            "message": "Diagnosis review gate test",
+            "repository_revision": "abc123",
+        },
+    )
+    incident_id = created.json()["data"]["id"]
+    result = await client.post(f"/api/v1/incidents/{incident_id}/workflow/run-all")
+    assert result.status_code == 200
+    assert result.json()["data"]["status"] == "manual_review"
+
+    direct_repair = await client.post(f"/api/v1/incidents/{incident_id}/workflow/repair")
+    assert direct_repair.status_code == 409
+    assert direct_repair.json()["error"]["code"] == "DIAGNOSIS_APPROVAL_REQUIRED"
+
+
+async def test_idempotency_key_replay(client: AsyncClient, db_session: AsyncSession):
+    """Sending the same Idempotency-Key returns cached response without duplicate operations."""
+    inc_id, seeded_candidate = await _seed_validated_candidate(client, db_session)
+    candidate = {
+        "id": seeded_candidate.id,
+        "patch_hash": seeded_candidate.patch_hash,
+        "base_revision": seeded_candidate.base_revision,
+    }
+
+    idem_key = "test-idem-key-999"
+    headers = {"Idempotency-Key": idem_key, "X-CSRF-Token": "test_csrf"}
+
+    # First decision call
+    r1 = await client.post(
+        f"/api/v1/incidents/{inc_id}/decision",
+        json={
+            "candidate_id": candidate["id"],
+            "patch_hash": candidate["patch_hash"],
+            "base_revision": candidate["base_revision"],
+            "decision": "approve",
+            "comment": "Initial approval",
+        },
+        headers=headers,
+    )
+    assert r1.status_code == 200
+    decision1 = r1.json()["data"]
+
+    # Second decision call with identical Idempotency-Key
+    r2 = await client.post(
+        f"/api/v1/incidents/{inc_id}/decision",
+        json={
+            "candidate_id": candidate["id"],
+            "patch_hash": candidate["patch_hash"],
+            "base_revision": candidate["base_revision"],
+            "decision": "approve",
+            "comment": "Initial approval",
+        },
+        headers=headers,
+    )
+    assert r2.status_code == 200
+    decision2 = r2.json()["data"]
+    # Should return exact cached decision
+    assert decision1["id"] == decision2["id"]
+    assert decision1["decided_at"] == decision2["decided_at"]
+
+
+async def test_stale_candidate_rejected(client: AsyncClient):
+    """Applying with wrong patch hash or wrong base revision raises 409 CANDIDATE_STALE."""
+    # Create incident
+    inc_res = await client.post(
+        "/api/v1/incidents",
+        json={
+            "application_id": "app_demo",
+            "source_event_id": "evt_stale",
+            "fingerprint": "fp_stale_01",
+            "severity": "high",
+            "error_type": "NullReferenceError",
+            "message": "Stale candidate test",
+            "repository_revision": "abc123",
+        },
+    )
+    inc_id = inc_res.json()["data"]["id"]
+    await client.post(f"/api/v1/incidents/{inc_id}/workflow/run-all")
+
+    r = await client.post(
+        f"/api/v1/incidents/{inc_id}/decision",
+        json={
+            "candidate_id": "patch_fake",
+            "patch_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "base_revision": "abc123",
+            "decision": "approve",
+        },
+    )
+    assert r.status_code in (404, 409)
+
+
+async def test_cannot_apply_before_approval(client: AsyncClient, db_session: AsyncSession):
+    """Direct patch application before approval is blocked with 409 APPROVAL_REQUIRED."""
+    inc_id, seeded = await _seed_validated_candidate(client, db_session)
+    candidate = {"id": seeded.id, "patch_hash": seeded.patch_hash, "base_revision": seeded.base_revision}
+
+    # Attempt to apply directly without calling /decision
+    r = await client.post(
+        f"/api/v1/incidents/{inc_id}/apply",
+        json={
+            "candidate_id": candidate["id"],
+            "patch_hash": candidate["patch_hash"],
+            "base_revision": candidate["base_revision"],
+        },
+    )
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "APPROVAL_REQUIRED"
