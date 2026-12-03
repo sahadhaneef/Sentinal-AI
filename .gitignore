@@ -27,3 +27,12 @@ frontend/docs/screenshots/*reference-contact.jpg
 *.pfx
 .DS_Store
 Thumbs.db
+
+# Python environment and temporary files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.coverage
+htmlcov/

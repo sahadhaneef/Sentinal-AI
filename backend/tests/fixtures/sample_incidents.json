@@ -1,0 +1,79 @@
+{
+  "detected_incident": {
+    "incident_id": "inc_0001",
+    "run_id": "run_0001",
+    "source_event_id": "evt_0003",
+    "error_type": "DATABASE_CONNECTION_ERROR",
+    "message": "Database connection could not be established.",
+    "severity": "high",
+    "app_id": "sample_app",
+    "repository_revision": "demo-revision-001",
+    "stack_trace": "Traceback (most recent call last): ...",
+    "log_reference": "artifact://logs/evt_0003",
+    "fingerprint": "fp_db_conn_sample_app_0003",
+    "schema_version": "1.0",
+    "stage": "monitoring",
+    "status": "detected",
+    "created_at": "2026-11-26T09:10:01Z",
+    "input_revision": "demo-revision-001",
+    "error": null
+  },
+  "diagnosis_result": {
+    "incident_id": "inc_0001",
+    "run_id": "run_0001",
+    "status": "available",
+    "hypothesis": "Database host configuration points to unreachable port.",
+    "affected_files": ["app/db.py"],
+    "uncertainty": "Low uncertainty; connection refused on configured port.",
+    "reference": "artifact://diagnosis/inc_0001",
+    "schema_version": "1.0",
+    "stage": "diagnosis",
+    "created_at": "2026-11-26T09:11:00Z",
+    "error": null
+  },
+  "repair_result": {
+    "incident_id": "inc_0001",
+    "run_id": "run_0001",
+    "candidate_id": "patch_0001",
+    "patch_hash": "sha256_abc123def456",
+    "version": 1,
+    "changed_files": ["app/db.py"],
+    "reference": "artifact://patches/patch_0001",
+    "schema_version": "1.0",
+    "stage": "repair",
+    "created_at": "2026-11-26T09:12:00Z",
+    "error": null
+  },
+  "testing_result_passed": {
+    "incident_id": "inc_0001",
+    "run_id": "run_0001",
+    "candidate_id": "patch_0001",
+    "patch_hash": "sha256_abc123def456",
+    "status": "passed",
+    "checks_passed": 5,
+    "checks_failed": 0,
+    "checks_reference": "artifact://tests/inc_0001_pass",
+    "schema_version": "1.0",
+    "stage": "testing",
+    "created_at": "2026-11-26T09:13:00Z",
+    "error": null
+  },
+  "testing_result_failed": {
+    "incident_id": "inc_0001",
+    "run_id": "run_0001",
+    "candidate_id": "patch_0001",
+    "patch_hash": "sha256_abc123def456",
+    "status": "failed",
+    "checks_passed": 3,
+    "checks_failed": 2,
+    "checks_reference": "artifact://tests/inc_0001_fail",
+    "schema_version": "1.0",
+    "stage": "testing",
+    "created_at": "2026-11-26T09:13:30Z",
+    "error": {
+      "code": "TEST_FAILURE",
+      "message": "2 integration tests failed in sandbox.",
+      "details": {"failed_tests": ["test_db_reconnect", "test_pool_timeout"]}
+    }
+  }
+}

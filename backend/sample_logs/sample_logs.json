@@ -1,0 +1,65 @@
+{
+  "normal_log": {
+    "source_event_id": "evt_0001",
+    "timestamp": "2026-11-26T09:00:00Z",
+    "level": "INFO",
+    "message": "Application health check passed.",
+    "app_id": "sample_app",
+    "repository_revision": "demo-revision-001",
+    "stack_trace": null,
+    "metadata": {
+      "endpoint": "/health",
+      "status_code": 200
+    }
+  },
+  "warning_log": {
+    "source_event_id": "evt_0002",
+    "timestamp": "2026-11-26T09:05:00Z",
+    "level": "WARNING",
+    "message": "Database connection pool usage exceeded 80%.",
+    "app_id": "sample_app",
+    "repository_revision": "demo-revision-001",
+    "stack_trace": null,
+    "metadata": {
+      "pool_usage": 0.85
+    }
+  },
+  "error_log": {
+    "source_event_id": "evt_0003",
+    "timestamp": "2026-11-26T09:10:00Z",
+    "level": "ERROR",
+    "message": "Database connection could not be established.",
+    "app_id": "sample_app",
+    "repository_revision": "demo-revision-001",
+    "stack_trace": "Traceback (most recent call last):\n  File \"app/db.py\", line 42, in connect\n    raise ConnectionError(\"Host unreachable\")\nConnectionError: Host unreachable",
+    "metadata": {
+      "db_host": "localhost",
+      "port": 5432
+    }
+  },
+  "critical_log": {
+    "source_event_id": "evt_0004",
+    "timestamp": "2026-11-26T09:15:00Z",
+    "level": "CRITICAL",
+    "message": "Unhandled exception in payment worker caused service crash.",
+    "app_id": "sample_app",
+    "repository_revision": "demo-revision-001",
+    "stack_trace": "Traceback (most recent call last):\n  File \"app/worker.py\", line 18, in run\n    raise RuntimeError(\"Fatal worker failure\")\nRuntimeError: Fatal worker failure",
+    "metadata": {
+      "worker_id": "worker-01"
+    }
+  },
+  "duplicate_error_log": {
+    "source_event_id": "evt_0003",
+    "timestamp": "2026-11-26T09:10:00Z",
+    "level": "ERROR",
+    "message": "Database connection could not be established.",
+    "app_id": "sample_app",
+    "repository_revision": "demo-revision-001",
+    "stack_trace": "Traceback (most recent call last):\n  File \"app/db.py\", line 42, in connect\n    raise ConnectionError(\"Host unreachable\")\nConnectionError: Host unreachable",
+    "metadata": {
+      "db_host": "localhost",
+      "port": 5432
+    }
+  }
+}

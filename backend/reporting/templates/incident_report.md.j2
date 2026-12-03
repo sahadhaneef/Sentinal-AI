@@ -1,0 +1,66 @@
+# SENTINEL AI — Incident Report
+
+**Incident ID:** `{{ report.incident_id }}`
+**Workflow Run ID:** `{{ report.run_id or "Unavailable" }}`
+**Report Version:** `v{{ report.report_version }}`
+**Generated At (UTC):** `{{ report.generated_at.isoformat() }}`
+**Final Outcome:** `{{ report.final_outcome.value }}`
+
+## Summary
+{{ report.summary }}
+
+## Diagnosis
+{% if report.diagnosis %}
+- **Status:** `{{ report.diagnosis.status }}`
+- **Hypothesis:** {{ report.diagnosis.hypothesis or "Unavailable" }}
+- **Affected Files:** {{ report.diagnosis.affected_files | join(", ") if report.diagnosis.affected_files else "None listed" }}
+- **Uncertainty:** {{ report.diagnosis.uncertainty or "Not specified" }}
+{% else %}
+*Diagnosis results were not supplied.*
+{% endif %}
+
+## Repair Candidate
+{% if report.patch %}
+- **Candidate ID:** `{{ report.patch.candidate_id }}`
+- **Patch Hash:** `{{ report.patch.patch_hash }}`
+- **Version:** `{{ report.patch.version }}`
+- **Changed Files:** {{ report.patch.changed_files | join(", ") if report.patch.changed_files else "None listed" }}
+{% else %}
+*Repair candidate results were not supplied.*
+{% endif %}
+
+## Testing Results
+{% if report.testing %}
+- **Status:** `{{ report.testing.status.value }}`
+- **Checks Passed:** {{ report.testing.checks_passed }}
+- **Checks Failed:** {{ report.testing.checks_failed }}
+{% else %}
+*Testing results were not supplied.*
+{% endif %}
+
+## Human Approval
+{% if report.approval %}
+- **Decision:** `{{ report.approval.decision }}`
+- **Decision At (UTC):** `{{ report.approval.decision_at.isoformat() }}`
+- **Candidate ID:** `{{ report.approval.candidate_id }}`
+- **Comment:** {{ report.approval.comment or "None" }}
+{% else %}
+*Human approval decision was not supplied.*
+{% endif %}
+
+## Post-Repair Verification
+{% if report.verification %}
+- **Status:** `{{ report.verification.status.value }}`
+- **Evidence Reference:** `{{ report.verification.evidence_reference or "Unavailable" }}`
+{% else %}
+*Verification evidence was not supplied.*
+{% endif %}
+
+## Limitations & Missing Evidence
+{% if report.limitations %}
+{% for item in report.limitations %}
+- {{ item }}
+{% endfor %}
+{% else %}
+- None recorded.
+{% endif %}
