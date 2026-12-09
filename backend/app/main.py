@@ -82,25 +82,28 @@ async def attach_request_id(request: Request, call_next):
     return response
 
 
-# ?? Session auto-issue (prototype) ????????????????????????????????????????????
 @app.middleware("http")
-async def auto_session(request: Request, call_next):
+async def development_auto_reviewer_session(request: Request, call_next):
+    """Issue an opt-in demo reviewer only when explicitly enabled in development."""
     response: Response = await call_next(request)
-    if _SESSION_COOKIE not in request.cookies:
-        token = create_session_token()
-        csrf = create_csrf_token()
+    runtime_settings = get_settings()
+    if (
+        runtime_settings.is_development
+        and runtime_settings.development_auto_reviewer_session
+        and not request.cookies.get(_SESSION_COOKIE)
+    ):
         response.set_cookie(
             _SESSION_COOKIE,
-            token,
-            max_age=settings.session_max_age_seconds,
+            create_session_token("demo_reviewer", role="reviewer"),
+            max_age=runtime_settings.session_max_age_seconds,
             httponly=True,
             samesite="lax",
         )
         response.set_cookie(
             _CSRF_COOKIE,
-            csrf,
-            max_age=settings.session_max_age_seconds,
-            httponly=False,  # JS needs to read this
+            create_csrf_token(),
+            max_age=runtime_settings.session_max_age_seconds,
+            httponly=False,
             samesite="lax",
         )
     return response

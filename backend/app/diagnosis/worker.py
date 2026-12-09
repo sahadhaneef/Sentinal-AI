@@ -302,6 +302,14 @@ class RegisteredDiagnosisAgent(AgentProtocol):
         finally:
             self._current_task = None
 
+    async def diagnose(
+        self,
+        admission: InvocationAdmissionDTO,
+        readers: DiagnosisReadersBundle,
+        context: TrustedDiagnosisContext,
+    ) -> TrustedDiagnosisOutcome:
+        return await self.execute_trusted(admission, readers, context)
+
     async def execute(self, inp: AgentInput) -> AgentOutput:
         """AgentProtocol fallback error if invoked directly outside DiagnosisSupervisor."""
         return AgentOutput(

@@ -18,8 +18,6 @@ if TYPE_CHECKING:
     pass
 
 
-_PROTOTYPE_ACTOR = "demo_reviewer"
-_PROTOTYPE_ROLE = "reviewer"
 _SESSION_COOKIE = "sentinel_session"
 _CSRF_COOKIE = "csrf_token"
 _CSRF_HEADER = "X-CSRF-Token"
@@ -59,7 +57,7 @@ def _verify_signature(signed: str) -> str | None:
     return value
 
 
-def create_session_token(actor_id: str = _PROTOTYPE_ACTOR, role: str = _PROTOTYPE_ROLE) -> str:
+def create_session_token(actor_id: str, role: str) -> str:
     if role not in ROLE_PERMISSIONS:
         raise ValueError(f"Unsupported role '{role}'.")
     ts = int(time.time())
@@ -74,9 +72,6 @@ def decode_session_identity(token: str, max_age: int = 86400) -> ActorIdentity |
     parts = raw.split(":")
     if len(parts) == 3:
         actor_id, role, ts_str = parts
-    elif len(parts) == 2:
-        actor_id, ts_str = parts
-        role = _PROTOTYPE_ROLE
     else:
         return None
     if role not in ROLE_PERMISSIONS:
@@ -85,7 +80,8 @@ def decode_session_identity(token: str, max_age: int = 86400) -> ActorIdentity |
         issued_at = int(ts_str)
     except ValueError:
         return None
-    if int(time.time()) - issued_at > max_age:
+    age = int(time.time()) - issued_at
+    if age < 0 or age > max_age:
         return None
     return ActorIdentity(actor_id=actor_id, role=role, permissions=ROLE_PERMISSIONS[role])
 
@@ -107,20 +103,13 @@ def get_current_actor_identity(request: Request) -> ActorIdentity | None:
         identity = decode_session_identity(raw_session, settings.session_max_age_seconds)
         if identity:
             return identity
-    if settings.is_development:
-        return ActorIdentity(
-            actor_id=_PROTOTYPE_ACTOR,
-            role=_PROTOTYPE_ROLE,
-            permissions=ROLE_PERMISSIONS[_PROTOTYPE_ROLE],
-        )
     return None
 
 
 def get_current_actor(request: Request) -> str | None:
     """Extract actor from signed session cookie.
 
-    In development mode, falls back to demo_reviewer if not authenticated.
-    Outside development mode, returns None if unauthenticated.
+    Returns None when there is no valid signed session.
     """
     identity = get_current_actor_identity(request)
     return identity.actor_id if identity else None
@@ -155,8 +144,6 @@ def verify_csrf(request: Request) -> None:
         return
     csrf_header = request.headers.get(_CSRF_HEADER, "")
     csrf_cookie = request.cookies.get(_CSRF_COOKIE, "")
-    if not csrf_header and not csrf_cookie and get_settings().is_development:
-        return
     if not csrf_cookie:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Missing CSRF cookie.")
     if not csrf_header or not hmac.compare_digest(csrf_header, csrf_cookie):

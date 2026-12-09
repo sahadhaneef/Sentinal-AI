@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import secrets
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -17,9 +19,19 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=BASE_DIR / ".env", extra="ignore")
 
     app_env: str = "development"
-    secret_key: str = "dev-secret-change-in-production-32chars"
+    secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
     session_max_age_seconds: int = 86400
     cors_allow_origin: str = "http://localhost:5173"
+
+    # Prototype accounts are supplied through the environment. Roles are fixed here,
+    # never accepted from login request data. Empty defaults disable login.
+    reviewer_username: str = ""
+    reviewer_password: str = ""
+    operator_username: str = ""
+    operator_password: str = ""
+    admin_username: str = ""
+    admin_password: str = ""
+    development_auto_reviewer_session: bool = False
 
     database_url: str = f"sqlite+aiosqlite:///{DB_PATH}"
 
@@ -38,6 +50,13 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
     log_format: str = "json"
+
+    @field_validator("secret_key")
+    @classmethod
+    def require_session_signing_key(cls, value: str) -> str:
+        if len(value) < 32:
+            raise ValueError("SECRET_KEY must contain at least 32 characters.")
+        return value
 
     @property
     def is_development(self) -> bool:

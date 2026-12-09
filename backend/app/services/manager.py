@@ -22,6 +22,8 @@ from ..db.models import (
     ApplicationAttempt,
     Artifact,
     Diagnosis,
+    DiagnosisInvocation,
+    DiagnosisProvenance,
     DiagnosisReviewDecision,
     Incident,
     IncidentEvent,
@@ -351,9 +353,7 @@ class ManagerAgent:
         lease_owner: str | None = None,
         job_id: str | None = None,
     ) -> dict[str, Any]:
-        """Stage 1: Run the Diagnosis Agent with timeout and schema normalization."""
-        import asyncio
-
+        """Stage 1: Run the trusted Diagnosis Agent or fail closed when unconfigured."""
         from ..diagnosis.worker import RegisteredDiagnosisAgent
 
         trusted_agent = self.registry.get(AgentType.DIAGNOSIS)
@@ -382,169 +382,6 @@ class ManagerAgent:
         await self.session.commit()
         return {"stage": "diagnosing", "status": "manual_review", "error": message}
 
-        start = datetime.now(UTC)
-        inp = AgentInput(
-            incident_id=incident_id,
-            run_id=run.id,
-            repository_revision=incident.repository_revision,
-            extra={
-                "source_log": incident.source_log,
-                "error_type": incident.error_type,
-                "error_message": incident.message,
-                "application_id": incident.application_id,
-            },
-        )
-
-        agent = self.registry.get(AgentType.DIAGNOSIS)
-        try:
-            output: AgentOutput = await asyncio.wait_for(
-                agent.execute(inp),
-                timeout=float(agent.timeout_seconds),
-            )
-        except TimeoutError:
-            output = AgentOutput(
-                success=False,
-                error=f"Diagnosis Agent timed out after {agent.timeout_seconds} seconds.",
-            )
-        except Exception as exc:
-            output = AgentOutput(success=False, error=str(exc))
-
-        duration_ms = int((datetime.now(UTC) - start).total_seconds() * 1000)
-
-        if not output.success or not isinstance(output.data, dict):
-            err_msg = output.error or "Diagnosis Agent returned invalid output."
-            run.last_error = err_msg
-            await self._record_execution(
-                run,
-                "diagnosis",
-                "error",
-                incident.repository_revision,
-                error_json=json.dumps({"error": err_msg}),
-                duration_ms=duration_ms,
-            )
-            await self._transition(
-                incident, run, "manual_review", payload={"reason": f"Diagnosis agent error: {err_msg}"}
-            )
-            await self.session.commit()
-            return {"stage": "diagnosing", "status": "manual_review", "error": err_msg}
-
-        data = output.data
-        diagnosis_status = data.get("status", "completed")
-        if diagnosis_status not in ("completed", "manual_review"):
-            diagnosis_status = "manual_review"
-
-        # Schema normalization for Sahad's module (supports hypothesis or root_cause)
-        hypothesis = str(data.get("hypothesis") or data.get("root_cause") or "").strip()
-        suggested_dir = str(data.get("suggested_direction") or data.get("suggested_fix") or "").strip()
-        confidence_label = str(data.get("confidence_label", "low")).lower()
-        if confidence_label not in ("low", "medium", "high"):
-            confidence_label = "low"
-        uncertainty = str(data.get("uncertainty", "")).strip()
-        raw_evidence = data.get("evidence") if "evidence" in data else data.get("affected_files", [])
-
-        normalized_evidence: list[dict[str, Any]] = []
-        validation_errors: list[str] = []
-
-        if not isinstance(raw_evidence, list):
-            validation_errors.append("Diagnosis evidence must be a list.")
-            raw_evidence = []
-
-        for idx, e in enumerate(raw_evidence):
-            if not isinstance(e, dict):
-                validation_errors.append(f"Evidence item {idx} is not an object.")
-                continue
-            file_path = str(e.get("file_path", "")).strip()
-            if not _is_safe_relative_path(file_path):
-                validation_errors.append(f"Unsafe or missing evidence file_path '{file_path}'.")
-                continue
-            try:
-                start_line = int(e.get("start_line", 1))
-                end_line = int(e.get("end_line", start_line))
-            except (TypeError, ValueError):
-                validation_errors.append(f"Invalid line numbers in evidence item {idx}.")
-                continue
-            if start_line < 1 or end_line < start_line:
-                validation_errors.append(f"Invalid line range {start_line}..{end_line} in '{file_path}'.")
-                continue
-
-            ev_rev = str(e.get("repository_revision") or incident.repository_revision).strip()
-            if ev_rev != incident.repository_revision:
-                validation_errors.append(
-                    f"Evidence revision '{ev_rev}' does not match incident revision '{incident.repository_revision}'."
-                )
-                continue
-
-            excerpt = str(e.get("excerpt") or "").strip() or f"Code evidence in {file_path}:{start_line}"
-            normalized_evidence.append(
-                {
-                    "file_path": file_path,
-                    "symbol": str(e.get("symbol", "")),
-                    "start_line": start_line,
-                    "end_line": end_line,
-                    "repository_revision": ev_rev,
-                    "artifact_id": str(e.get("artifact_id") or f"art_code_{incident_id}_{idx}"),
-                    "excerpt": excerpt,
-                }
-            )
-
-        if diagnosis_status == "completed":
-            if not hypothesis:
-                validation_errors.append("Completed diagnosis missing hypothesis/root_cause.")
-            if not normalized_evidence:
-                validation_errors.append("Completed diagnosis has no valid revision-matched code evidence.")
-
-        if validation_errors:
-            diagnosis_status = "manual_review"
-            reason = "; ".join(validation_errors)
-            uncertainty = f"{uncertainty} Validation gate: {reason}".strip()
-            run.last_error = reason
-
-        # Persist diagnosis
-        diag = Diagnosis(
-            incident_id=incident_id,
-            run_id=run.id,
-            hypothesis=hypothesis,
-            confidence_label=confidence_label,
-            uncertainty=uncertainty,
-            suggested_direction=suggested_dir,
-            evidence_json=json.dumps(normalized_evidence),
-            status=diagnosis_status,
-        )
-        self.session.add(diag)
-
-        await self._record_execution(
-            run,
-            "diagnosis",
-            "error" if validation_errors else "completed",
-            incident.repository_revision,
-            error_json=json.dumps({"errors": validation_errors}) if validation_errors else None,
-            duration_ms=duration_ms,
-        )
-
-        if diagnosis_status == "manual_review":
-            await self._transition(
-                incident,
-                run,
-                "manual_review",
-                payload={
-                    "reason": "; ".join(validation_errors)
-                    if validation_errors
-                    else "No supported evidence found or uncertainty too high."
-                },
-            )
-        else:
-            await self._transition(
-                incident, run, "awaiting_diagnosis_review", payload={"hypothesis": hypothesis, "review_required": True}
-            )
-
-        await self.session.commit()
-        return {
-            "stage": "diagnosing",
-            "status": "awaiting_diagnosis_review" if diagnosis_status == "completed" else "manual_review",
-            "data": data,
-            "validation_errors": validation_errors,
-        }
-
     async def review_diagnosis(
         self,
         *,
@@ -559,7 +396,7 @@ class ManagerAgent:
         reason: str | None = None,
     ) -> DiagnosisReviewDecision:
         """Record a human review bound to the exact accepted diagnosis and gate Repair."""
-        from sqlalchemy import select
+        from sqlalchemy import select, update
 
         from ..diagnosis.repository import compute_diagnosis_result_sha256
 
@@ -608,6 +445,38 @@ class ManagerAgent:
         if run.state != "awaiting_diagnosis_review" or diagnosis.status != "completed":
             raise ConflictError("Only a completed diagnosis awaiting review can be decided.")
         is_final = decision in {"approve", "reject"}
+        target_state = {
+            "approve": "diagnosis_approved",
+            "reject": "manual_review",
+            "request_review": "awaiting_diagnosis_review",
+        }[decision]
+        now = datetime.now(UTC)
+        run_values: dict[str, Any] = {"state": target_state}
+        if decision == "reject":
+            run_values["finished_at"] = now
+        run_cas = await self.session.execute(
+            update(IncidentRun)
+            .where(
+                IncidentRun.id == run_id,
+                IncidentRun.incident_id == incident_id,
+                IncidentRun.state == "awaiting_diagnosis_review",
+                IncidentRun.finished_at.is_(None),
+            )
+            .values(**run_values)
+        )
+        incident_cas = await self.session.execute(
+            update(Incident)
+            .where(
+                Incident.id == incident_id,
+                Incident.active_run_id == run_id,
+                Incident.status == "awaiting_diagnosis_review",
+            )
+            .values(status=target_state, current_stage=target_state, updated_at=now)
+        )
+        if run_cas.rowcount != 1 or incident_cas.rowcount != 1:
+            await self.session.rollback()
+            raise ConflictError("Diagnosis review lost a race with cancellation or a newer workflow run.")
+
         record = DiagnosisReviewDecision(
             incident_id=incident_id,
             run_id=run_id,
@@ -624,55 +493,160 @@ class ManagerAgent:
         diagnosis.review_status = (
             "approved" if decision == "approve" else ("rejected" if decision == "reject" else "pending_review")
         )
-        if decision == "approve":
-            await self._transition(
-                incident,
-                run,
-                "diagnosis_approved",
-                actor_id=actor_id,
-                payload={"diagnosis_id": diagnosis_id, "review_id": record.id},
-            )
-        elif decision == "reject":
-            await self._transition(
-                incident,
-                run,
-                "manual_review",
-                actor_id=actor_id,
-                payload={
-                    "diagnosis_id": diagnosis_id,
-                    "review_id": record.id,
-                    "reason": reason or "Diagnosis rejected by reviewer.",
-                },
-            )
-        else:
-            await self._emit_event(
-                incident_id=incident_id,
-                run_id=run_id,
-                event_type="diagnosis_review_requested",
-                actor_type="human",
-                actor_id=actor_id,
-                payload={"diagnosis_id": diagnosis_id, "review_id": record.id, "reason": reason},
-            )
+        await self._emit_event(
+            incident_id=incident_id,
+            run_id=run_id,
+            event_type="diagnosis_review_requested" if decision == "request_review" else target_state,
+            actor_type="human",
+            actor_id=actor_id,
+            payload={
+                "diagnosis_id": diagnosis_id,
+                "review_id": record.id,
+                "decision": decision,
+                "reason": reason,
+            },
+        )
         await self.session.commit()
         await self.session.refresh(record)
         return record
+
+    async def _approved_diagnosis_for_active_run(self, incident_id: str) -> tuple[Incident, IncidentRun, Diagnosis]:
+        """Return only the digest-approved Diagnosis whose full scope matches the active run."""
+        from sqlalchemy import select
+
+        from ..diagnosis.repository import compute_diagnosis_result_sha256
+
+        incident, run = await self._get_incident_and_run(incident_id)
+        if run.id != incident.active_run_id or run.finished_at is not None:
+            raise ConflictError("Repair requires the current active workflow run.")
+        if run.state == "awaiting_diagnosis_review":
+            from ..core.errors import DiagnosisApprovalRequiredError
+
+            raise DiagnosisApprovalRequiredError()
+        if run.state not in {"diagnosis_approved", "revision_requested"}:
+            raise ConflictError("Repair is not eligible in the current workflow state.")
+        approval = await self.session.scalar(
+            select(DiagnosisReviewDecision).where(
+                DiagnosisReviewDecision.incident_id == incident_id,
+                DiagnosisReviewDecision.run_id == run.id,
+                DiagnosisReviewDecision.decision == "approve",
+                DiagnosisReviewDecision.is_final.is_(True),
+            )
+        )
+        diagnosis = (
+            await self.session.scalar(
+                select(Diagnosis).where(
+                    Diagnosis.id == approval.diagnosis_id,
+                    Diagnosis.incident_id == incident_id,
+                    Diagnosis.run_id == run.id,
+                )
+            )
+            if approval is not None
+            else None
+        )
+        if diagnosis is None or diagnosis.review_status != "approved" or diagnosis.status != "completed":
+            raise ConflictError("Repair requires an authorized approval for this run's accepted Diagnosis.")
+
+        provenance = await self.session.scalar(
+            select(DiagnosisProvenance).where(
+                DiagnosisProvenance.diagnosis_id == diagnosis.id,
+                DiagnosisProvenance.run_id == run.id,
+                DiagnosisProvenance.incident_id == incident.id,
+                DiagnosisProvenance.application_id == incident.application_id,
+                DiagnosisProvenance.repository_id == diagnosis.repository_id,
+                DiagnosisProvenance.revision_id == diagnosis.revision_id,
+                DiagnosisProvenance.repository_revision == incident.repository_revision,
+                DiagnosisProvenance.snapshot_id == diagnosis.snapshot_id,
+                DiagnosisProvenance.result_sha256 == diagnosis.result_sha256,
+            )
+        )
+        invocation = await self.session.scalar(
+            select(DiagnosisInvocation).where(
+                DiagnosisInvocation.invocation_id == diagnosis.invocation_id,
+                DiagnosisInvocation.run_id == run.id,
+                DiagnosisInvocation.incident_id == incident.id,
+                DiagnosisInvocation.application_id == incident.application_id,
+                DiagnosisInvocation.repository_id == diagnosis.repository_id,
+                DiagnosisInvocation.revision_id == diagnosis.revision_id,
+                DiagnosisInvocation.repository_revision == diagnosis.repository_revision,
+                DiagnosisInvocation.snapshot_id == diagnosis.snapshot_id,
+                DiagnosisInvocation.status == "accepted",
+                DiagnosisInvocation.cancel_requested.is_(False),
+                DiagnosisInvocation.superseded_by_invocation_id.is_(None),
+                DiagnosisInvocation.accepted_diagnosis_id == diagnosis.id,
+            )
+        )
+        canonical_digest = compute_diagnosis_result_sha256(
+            incident_id=diagnosis.incident_id,
+            run_id=diagnosis.run_id,
+            repository_revision=diagnosis.repository_revision or "",
+            status=diagnosis.status,
+            hypothesis=diagnosis.hypothesis,
+            confidence_label=diagnosis.confidence_label,
+            uncertainty=diagnosis.uncertainty,
+            suggested_direction=diagnosis.suggested_direction,
+            evidence=json.loads(diagnosis.evidence_json),
+        )
+        snapshot_matches = incident.snapshot_id is None or diagnosis.snapshot_id == incident.snapshot_id
+        if (
+            approval is None
+            or approval.diagnosis_id != diagnosis.id
+            or approval.repository_revision != diagnosis.repository_revision
+            or approval.diagnosis_sha256 != diagnosis.result_sha256
+            or provenance is None
+            or invocation is None
+            or not snapshot_matches
+            or diagnosis.application_id != incident.application_id
+            or diagnosis.repository_revision != incident.repository_revision
+            or not diagnosis.result_sha256
+            or canonical_digest != diagnosis.result_sha256
+            or diagnosis.invocation_id is None
+        ):
+            raise ConflictError("Diagnosis approval scope, provenance, or canonical digest is no longer valid.")
+        return incident, run, diagnosis
 
     async def run_repair_stage(self, incident_id: str) -> dict[str, Any]:
         """Stage 2: Run the Repair Agent with timeout, hash verification, and diff validation."""
         import asyncio
 
-        from sqlalchemy import select
+        from sqlalchemy import select, update
 
-        incident, run = await self._get_incident_and_run(incident_id)
-        latest_diag = await self.session.scalar(
-            select(Diagnosis).where(Diagnosis.incident_id == incident_id).order_by(Diagnosis.created_at.desc())
+        incident, run, latest_diag = await self._approved_diagnosis_for_active_run(incident_id)
+        expected_state = run.state
+        dispatch_time = datetime.now(UTC)
+        run_cas = await self.session.execute(
+            update(IncidentRun)
+            .where(
+                IncidentRun.id == run.id,
+                IncidentRun.incident_id == incident.id,
+                IncidentRun.state == expected_state,
+                IncidentRun.state.in_(["diagnosis_approved", "revision_requested"]),
+                IncidentRun.finished_at.is_(None),
+            )
+            .values(state="generating_patch")
         )
-        if latest_diag is None or latest_diag.review_status != "approved":
-            from ..core.errors import DiagnosisApprovalRequiredError
-
-            raise DiagnosisApprovalRequiredError()
-        if run.state != "generating_patch":
-            await self._transition(incident, run, "generating_patch")
+        incident_cas = await self.session.execute(
+            update(Incident)
+            .where(
+                Incident.id == incident.id,
+                Incident.active_run_id == run.id,
+                Incident.status == expected_state,
+            )
+            .values(status="generating_patch", current_stage="generating_patch", updated_at=dispatch_time)
+        )
+        if run_cas.rowcount != 1 or incident_cas.rowcount != 1:
+            await self.session.rollback()
+            raise ConflictError("Repair dispatch lost a race with cancellation or another dispatcher.")
+        run.state = incident.status = incident.current_stage = "generating_patch"
+        await self._emit_event(
+            incident_id=incident.id,
+            run_id=run.id,
+            event_type="generating_patch",
+            actor_type="system",
+            actor_id="manager",
+            payload={"diagnosis_id": latest_diag.id, "repair_dispatch": True},
+        )
+        await self.session.commit()
 
         # Check retry limit
         all_candidates = (
@@ -692,9 +666,6 @@ class ManagerAgent:
             await self.session.commit()
             return {"stage": "generating_patch", "status": "unresolved", "reason": "Max retries reached."}
 
-        latest_diag = await self.session.scalar(
-            select(Diagnosis).where(Diagnosis.incident_id == incident_id).order_by(Diagnosis.created_at.desc())
-        )
         diag_context: dict[str, Any] = {}
         if latest_diag:
             diag_context = {

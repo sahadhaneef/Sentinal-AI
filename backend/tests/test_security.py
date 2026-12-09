@@ -7,15 +7,23 @@ import uuid
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_session_token
-from app.db.models import Incident, PatchCandidate, ValidationResult
+from app.db.models import Incident, IncidentEvent, PatchCandidate, ValidationResult
 from app.db.session import get_db
 from app.main import app
 from app.services.manager import ManagerAgent
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_operational_sqlite_connection_enforces_foreign_keys(db_session: AsyncSession):
+    db_session.add(IncidentEvent(incident_id="missing-incident", event_type="invalid_fk"))
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
 
 
 async def _seed_validated_candidate(client: AsyncClient, db_session: AsyncSession) -> tuple[str, PatchCandidate]:
@@ -66,10 +74,19 @@ async def _seed_validated_candidate(client: AsyncClient, db_session: AsyncSessio
 
 async def test_auth_login_logout(client: AsyncClient):
     """Reviewer can login and logout cleanly."""
-    res = await client.post("/api/v1/auth/login", json={"username": "alice_reviewer", "role": "reviewer"})
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    settings.reviewer_username = "alice_reviewer"
+    settings.reviewer_password = "test-reviewer-secret"
+    res = await client.post(
+        "/api/v1/auth/login",
+        json={"username": "alice_reviewer", "password": "test-reviewer-secret", "role": "admin"},
+    )
     assert res.status_code == 200
     data = res.json()["data"]
     assert data["actor_id"] == "alice_reviewer"
+    assert data["role"] == "reviewer"
     assert data["authenticated"] is True
 
     # Check /me
@@ -79,6 +96,117 @@ async def test_auth_login_logout(client: AsyncClient):
     # Logout
     logout_res = await client.post("/api/v1/auth/logout")
     assert logout_res.status_code == 200
+
+
+async def test_login_requires_server_configured_credentials_and_ignores_requested_role(client: AsyncClient):
+    response = await client.post(
+        "/api/v1/auth/login",
+        json={"username": "intruder", "password": "wrong", "role": "reviewer"},
+    )
+    assert response.status_code == 401
+
+
+async def test_configured_operator_cannot_request_reviewer_role(client: AsyncClient):
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    settings.operator_username = "configured_operator"
+    settings.operator_password = "test-operator-secret"
+    response = await client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": "configured_operator",
+            "password": "test-operator-secret",
+            "role": "reviewer",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["role"] == "operator"
+    assert "diagnosis:review" not in response.json()["data"]["permissions"]
+
+
+async def test_development_request_does_not_get_automatic_reviewer(client: AsyncClient):
+    client.cookies.delete("sentinel_session")
+    me = await client.get("/api/v1/auth/me")
+    assert me.status_code == 401
+    for path, body in (
+        (
+            "/api/v1/incidents/inc_missing/diagnosis/review",
+            {
+                "diagnosis_id": "diag_missing",
+                "run_id": "run_missing",
+                "repository_revision": "abc123",
+                "diagnosis_sha256": "a" * 64,
+                "decision": "approve",
+            },
+        ),
+        (
+            "/api/v1/incidents/inc_missing/decision",
+            {
+                "candidate_id": "patch_missing",
+                "patch_hash": "sha256:" + "a" * 64,
+                "base_revision": "abc123",
+                "decision": "approve",
+            },
+        ),
+        (
+            "/api/v1/incidents/inc_missing/apply",
+            {
+                "candidate_id": "patch_missing",
+                "patch_hash": "sha256:" + "a" * 64,
+                "base_revision": "abc123",
+            },
+        ),
+    ):
+        response = await client.post(path, json=body)
+        assert response.status_code == 401
+    repair = await client.post("/api/v1/incidents/inc_missing/workflow/repair")
+    assert repair.status_code == 401
+
+
+async def test_unauthenticated_caller_cannot_obtain_permissions_in_production(client: AsyncClient, monkeypatch):
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "app_env", "production")
+    monkeypatch.setattr(settings, "development_auto_reviewer_session", False)
+    client.cookies.delete("sentinel_session")
+    assert (await client.get("/api/v1/auth/me")).status_code == 401
+    assert (await client.post("/api/v1/incidents/inc_missing/workflow/repair")).status_code == 401
+    assert (
+        await client.post(
+            "/api/v1/incidents/inc_missing/apply",
+            json={"candidate_id": "c1", "patch_hash": "sha256:" + "a" * 64, "base_revision": "abc123"},
+        )
+    ).status_code == 401
+
+
+async def test_automatic_reviewer_is_opt_in_development_only(client: AsyncClient, monkeypatch):
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "development_auto_reviewer_session", True)
+    monkeypatch.setattr(settings, "app_env", "development")
+    client.cookies.delete("sentinel_session")
+    response = await client.get("/api/v1/health")
+    assert "sentinel_session" in response.cookies
+    assert "csrf_token" in response.cookies
+    me = await client.get("/api/v1/auth/me")
+    assert me.status_code == 200
+    assert me.json()["data"]["role"] == "reviewer"
+
+    monkeypatch.setattr(settings, "app_env", "production")
+    client.cookies.delete("sentinel_session")
+    client.cookies.delete("csrf_token")
+    production_response = await client.get("/api/v1/health")
+    assert "sentinel_session" not in production_response.cookies
+
+
+async def test_tampered_session_claim_is_rejected(client: AsyncClient):
+    token = create_session_token("forged_user", role="reviewer")
+    client.cookies.set("sentinel_session", token.replace("reviewer", "admin"))
+    response = await client.get("/api/v1/auth/me")
+    assert response.status_code == 401
 
 
 async def test_csrf_mismatch_rejected(db_session: AsyncSession):
@@ -92,7 +220,7 @@ async def test_csrf_mismatch_rejected(db_session: AsyncSession):
     async with AsyncClient(
         transport=ASGITransport(app=app),
         base_url="http://test",
-        cookies={"csrf_token": "valid_token", "sentinel_session": create_session_token("reviewer1")},
+        cookies={"csrf_token": "valid_token", "sentinel_session": create_session_token("reviewer1", role="reviewer")},
         headers={"X-CSRF-Token": "wrong_token"},
     ) as ac:
         r = await ac.post(
@@ -124,7 +252,38 @@ async def test_viewer_cannot_submit_diagnosis_review(client: AsyncClient):
     assert response.status_code == 403
 
 
-async def test_run_all_and_direct_repair_stop_without_diagnosis_review(client: AsyncClient):
+async def test_operator_cannot_submit_diagnosis_review(client: AsyncClient):
+    client.cookies.set("sentinel_session", create_session_token("operator1", role="operator"))
+    response = await client.post(
+        "/api/v1/incidents/inc_missing/diagnosis/review",
+        json={
+            "diagnosis_id": "diag_missing",
+            "run_id": "run_missing",
+            "repository_revision": "abc123",
+            "diagnosis_sha256": "a" * 64,
+            "decision": "approve",
+        },
+    )
+    assert response.status_code == 403
+
+
+async def test_viewer_cannot_dispatch_repair(client: AsyncClient):
+    client.cookies.set("sentinel_session", create_session_token("viewer_only", role="viewer"))
+    response = await client.post("/api/v1/incidents/inc_missing/workflow/repair")
+    assert response.status_code == 403
+
+
+async def test_run_all_and_direct_repair_stop_without_diagnosis_review(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    tmp_path,
+    monkeypatch,
+):
+    from app.agents.registry import AgentType, get_registry
+
+    from .test_diagnosis_supervisor import _registered_incident, _Worker
+
+    # 1. Without a trusted Diagnosis worker, run-all stops at manual_review and Repair conflicts.
     created = await client.post(
         "/api/v1/incidents",
         json={
@@ -144,7 +303,24 @@ async def test_run_all_and_direct_repair_stop_without_diagnosis_review(client: A
 
     direct_repair = await client.post(f"/api/v1/incidents/{incident_id}/workflow/repair")
     assert direct_repair.status_code == 409
-    assert direct_repair.json()["error"]["code"] == "DIAGNOSIS_APPROVAL_REQUIRED"
+    assert direct_repair.json()["error"]["code"] == "CONFLICT"
+
+    # 2. With a trusted Diagnosis worker, run-all stops at awaiting_diagnosis_review and Repair requires approval.
+    trusted_inc, _, _, blob_store = await _registered_incident(db_session, tmp_path, start_run=False)
+    monkeypatch.setattr("app.services.diagnosis_supervisor.ContentAddressedBlobStore", lambda: blob_store)
+    registry = get_registry()
+    original = registry.get(AgentType.DIAGNOSIS)
+    try:
+        registry.register_diagnosis_worker(_Worker())
+        trusted_run = await client.post(f"/api/v1/incidents/{trusted_inc.id}/workflow/run-all")
+        assert trusted_run.status_code == 200, trusted_run.text
+        assert trusted_run.json()["data"]["status"] == "awaiting_diagnosis_review"
+
+        blocked_repair = await client.post(f"/api/v1/incidents/{trusted_inc.id}/workflow/repair")
+        assert blocked_repair.status_code == 409
+        assert blocked_repair.json()["error"]["code"] == "DIAGNOSIS_APPROVAL_REQUIRED"
+    finally:
+        registry.register(original)
 
 
 async def test_idempotency_key_replay(client: AsyncClient, db_session: AsyncSession):
@@ -226,6 +402,8 @@ async def test_stale_candidate_rejected(client: AsyncClient):
 async def test_cannot_apply_before_approval(client: AsyncClient, db_session: AsyncSession):
     """Direct patch application before approval is blocked with 409 APPROVAL_REQUIRED."""
     inc_id, seeded = await _seed_validated_candidate(client, db_session)
+    # Applying is a separately authorized capability from patch approval.
+    client.cookies.set("sentinel_session", create_session_token("operator1", role="operator"))
     candidate = {"id": seeded.id, "patch_hash": seeded.patch_hash, "base_revision": seeded.base_revision}
 
     # Attempt to apply directly without calling /decision
@@ -239,3 +417,17 @@ async def test_cannot_apply_before_approval(client: AsyncClient, db_session: Asy
     )
     assert r.status_code == 409
     assert r.json()["error"]["code"] == "APPROVAL_REQUIRED"
+
+
+async def test_patch_reviewer_lacks_apply_permission(client: AsyncClient, db_session: AsyncSession):
+    inc_id, seeded = await _seed_validated_candidate(client, db_session)
+    client.cookies.set("sentinel_session", create_session_token("reviewer_only", role="reviewer"))
+    response = await client.post(
+        f"/api/v1/incidents/{inc_id}/apply",
+        json={
+            "candidate_id": seeded.id,
+            "patch_hash": seeded.patch_hash,
+            "base_revision": seeded.base_revision,
+        },
+    )
+    assert response.status_code == 403

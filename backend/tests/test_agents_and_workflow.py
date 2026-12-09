@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 
 import pytest
@@ -13,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.registry import AgentInput, AgentOutput, AgentProtocol, AgentType, get_registry
 from app.core.errors import DiagnosisApprovalRequiredError
 from app.db.models import Diagnosis
-from app.diagnosis.repository import compute_diagnosis_result_sha256
 from app.services.manager import ManagerAgent
 
 pytestmark = pytest.mark.asyncio
@@ -55,58 +53,28 @@ async def _seed_incident_at_stage(db_session: AsyncSession, stage: str = "detect
     return inc.id, run.id
 
 
-async def _approve_seed_diagnosis(db_session: AsyncSession, incident_id: str, run_id: str) -> None:
-    """Create a digest-bound test diagnosis and approve it through Manager's review service."""
-    evidence = [
-        {
-            "file_path": "src/registration.py",
-            "symbol": "register_user",
-            "start_line": 1,
-            "end_line": 1,
-            "repository_revision": "abc123",
-            "artifact_id": "source-test-1",
-            "excerpt": "def register_user():",
-        }
-    ]
-    digest = compute_diagnosis_result_sha256(
-        incident_id=incident_id,
-        run_id=run_id,
-        repository_revision="abc123",
-        status="completed",
-        hypothesis="A test diagnosis with a bound citation.",
-        confidence_label="high",
-        uncertainty="Test fixture.",
-        suggested_direction="Test repair.",
-        evidence=evidence,
+async def _create_reviewed_trusted_incident(db_session: AsyncSession, tmp_path) -> str:
+    """Exercise the supervised synthetic worker and persist review through the Manager service."""
+    from app.services.diagnosis_supervisor import DiagnosisSupervisor
+
+    from .test_diagnosis_supervisor import _registered_incident, _Worker
+
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident.id, worker=_Worker()
     )
-    diagnosis_id = f"diag_{uuid.uuid4().hex[:12]}"
-    db_session.add(
-        Diagnosis(
-            id=diagnosis_id,
-            incident_id=incident_id,
-            run_id=run_id,
-            hypothesis="A test diagnosis with a bound citation.",
-            confidence_label="high",
-            uncertainty="Test fixture.",
-            suggested_direction="Test repair.",
-            evidence_json=json.dumps(evidence),
-            status="completed",
-            repository_revision="abc123",
-            result_sha256=digest,
-            review_status="pending_review",
-        )
-    )
-    await db_session.commit()
+    diagnosis = await db_session.get(Diagnosis, result["diagnosis_id"])
     await ManagerAgent(db_session).review_diagnosis(
-        incident_id=incident_id,
-        diagnosis_id=diagnosis_id,
-        run_id=run_id,
-        repository_revision="abc123",
-        diagnosis_sha256=digest,
+        incident_id=incident.id,
+        diagnosis_id=diagnosis.id,
+        run_id=diagnosis.run_id,
+        repository_revision=diagnosis.repository_revision,
+        diagnosis_sha256=diagnosis.result_sha256,
         decision="approve",
         actor_id="test_reviewer",
         actor_role="reviewer",
     )
+    return incident.id
 
 
 # ── Diagnosis hardening ───────────────────────────────────────────────────────
@@ -171,25 +139,24 @@ async def test_diagnosis_revision_mismatch_forces_manual_review(db_session: Asyn
 # ── Repair hardening ──────────────────────────────────────────────────────────
 
 
-async def test_repair_rejects_malformed_diff(db_session: AsyncSession):
+async def test_repair_rejects_malformed_diff(db_session: AsyncSession, tmp_path):
     registry = get_registry()
     original = registry.get(AgentType.REPAIR)
     try:
 
-        async def bad_repair(_inp):
+        async def bad_repair(inp):
             return AgentOutput(
                 success=True,
                 data={
                     "diff": "not a unified diff at all",
                     "patch_hash": "sha256:fake",
                     "changed_files": ["src/registration.py"],
-                    "base_revision": "abc123",
+                    "base_revision": inp.repository_revision,
                 },
             )
 
         registry.register(_MockAgent(AgentType.REPAIR, bad_repair))
-        inc_id, run_id = await _seed_incident_at_stage(db_session, "awaiting_diagnosis_review")
-        await _approve_seed_diagnosis(db_session, inc_id, run_id)
+        inc_id = await _create_reviewed_trusted_incident(db_session, tmp_path)
         res = await ManagerAgent(db_session).run_repair_stage(inc_id)
         assert res["status"] == "manual_review"
         assert "malformed" in res["error"].lower()
@@ -203,25 +170,24 @@ async def test_repair_cannot_bypass_pending_diagnosis_review(db_session: AsyncSe
         await ManagerAgent(db_session).run_repair_stage(incident_id)
 
 
-async def test_repair_rejects_hash_mismatch_and_traversal(db_session: AsyncSession):
+async def test_repair_rejects_hash_mismatch_and_traversal(db_session: AsyncSession, tmp_path):
     registry = get_registry()
     original = registry.get(AgentType.REPAIR)
     try:
 
-        async def unsafe_repair(_inp):
+        async def unsafe_repair(inp):
             return AgentOutput(
                 success=True,
                 data={
                     "diff": "--- a/../../etc/passwd\n+++ b/../../etc/passwd\n@@ -1 +1 @@\n-a\n+b\n",
                     "patch_hash": "sha256:000000000000",
                     "changed_files": ["../../etc/passwd"],
-                    "base_revision": "abc123",
+                    "base_revision": inp.repository_revision,
                 },
             )
 
         registry.register(_MockAgent(AgentType.REPAIR, unsafe_repair))
-        inc_id, run_id = await _seed_incident_at_stage(db_session, "awaiting_diagnosis_review")
-        await _approve_seed_diagnosis(db_session, inc_id, run_id)
+        inc_id = await _create_reviewed_trusted_incident(db_session, tmp_path)
         res = await ManagerAgent(db_session).run_repair_stage(inc_id)
         assert res["status"] == "manual_review"
         assert "unsafe" in res["error"].lower() or "hash" in res["error"].lower()
@@ -229,7 +195,7 @@ async def test_repair_rejects_hash_mismatch_and_traversal(db_session: AsyncSessi
         registry.register(original)
 
 
-async def test_repair_timeout_transitions_timed_out(db_session: AsyncSession):
+async def test_repair_timeout_transitions_timed_out(db_session: AsyncSession, tmp_path):
     registry = get_registry()
     original = registry.get(AgentType.REPAIR)
     try:
@@ -239,8 +205,7 @@ async def test_repair_timeout_transitions_timed_out(db_session: AsyncSession):
             return AgentOutput(success=True, data={})
 
         registry.register(_MockAgent(AgentType.REPAIR, slow_repair, timeout_seconds=0.05))
-        inc_id, run_id = await _seed_incident_at_stage(db_session, "awaiting_diagnosis_review")
-        await _approve_seed_diagnosis(db_session, inc_id, run_id)
+        inc_id = await _create_reviewed_trusted_incident(db_session, tmp_path)
         res = await ManagerAgent(db_session).run_repair_stage(inc_id)
         assert res["status"] == "timed_out"
     finally:
@@ -250,13 +215,12 @@ async def test_repair_timeout_transitions_timed_out(db_session: AsyncSession):
 # ── Testing hardening ─────────────────────────────────────────────────────────
 
 
-async def test_testing_rejects_empty_checks_false_positive(db_session: AsyncSession):
+async def test_testing_rejects_empty_checks_false_positive(db_session: AsyncSession, tmp_path):
     registry = get_registry()
     original = registry.get(AgentType.TESTING)
     try:
-        inc_id, run_id = await _seed_incident_at_stage(db_session, "awaiting_diagnosis_review")
+        inc_id = await _create_reviewed_trusted_incident(db_session, tmp_path)
         manager = ManagerAgent(db_session)
-        await _approve_seed_diagnosis(db_session, inc_id, run_id)
         await manager.run_repair_stage(inc_id)
 
         async def empty_checks(inp):
@@ -278,13 +242,12 @@ async def test_testing_rejects_empty_checks_false_positive(db_session: AsyncSess
         registry.register(original)
 
 
-async def test_testing_rejects_nonzero_exit_code(db_session: AsyncSession):
+async def test_testing_rejects_nonzero_exit_code(db_session: AsyncSession, tmp_path):
     registry = get_registry()
     original = registry.get(AgentType.TESTING)
     try:
-        inc_id, run_id = await _seed_incident_at_stage(db_session, "awaiting_diagnosis_review")
+        inc_id = await _create_reviewed_trusted_incident(db_session, tmp_path)
         manager = ManagerAgent(db_session)
-        await _approve_seed_diagnosis(db_session, inc_id, run_id)
         await manager.run_repair_stage(inc_id)
 
         async def lying_test(inp):
@@ -313,13 +276,12 @@ async def test_testing_rejects_nonzero_exit_code(db_session: AsyncSession):
         registry.register(original)
 
 
-async def test_testing_timeout_transitions_timed_out(db_session: AsyncSession):
+async def test_testing_timeout_transitions_timed_out(db_session: AsyncSession, tmp_path):
     registry = get_registry()
     original = registry.get(AgentType.TESTING)
     try:
-        inc_id, run_id = await _seed_incident_at_stage(db_session, "awaiting_diagnosis_review")
+        inc_id = await _create_reviewed_trusted_incident(db_session, tmp_path)
         manager = ManagerAgent(db_session)
-        await _approve_seed_diagnosis(db_session, inc_id, run_id)
         await manager.run_repair_stage(inc_id)
 
         async def slow_test(_inp):

@@ -51,6 +51,7 @@ class _Worker:
         self.failures = failures
         self.calls = 0
         self.supervisor = supervisor
+        self.session_to_check = None
 
     async def diagnose(
         self,
@@ -59,6 +60,9 @@ class _Worker:
         context: TrustedDiagnosisContext,
     ) -> TrustedDiagnosisOutcome:
         self.calls += 1
+        if self.session_to_check is not None:
+            assert not self.session_to_check.in_transaction()
+            assert self.session_to_check.sync_session.get_transaction() is None
         if self.supervisor is not None:
             await self.supervisor.cancel_run_invocations(admission.run_id, "test stale fence")
         if self.calls <= self.failures:
@@ -135,18 +139,37 @@ class _Worker:
 async def _registered_incident(
     session: AsyncSession,
     tmp_path: Path,
+    *,
+    application_id: str | None = None,
+    start_run: bool = True,
 ) -> tuple[Incident, str, ManagerDiagnosisStore, ContentAddressedBlobStore]:
-    application_id = f"app_{uuid.uuid4().hex[:10]}"
-    session.add(
-        Application(
-            id=application_id,
-            name="Phase 6 test",
-            description="",
-            workspace_key="test",
-            repository_revision="a" * 40,
+    if application_id is None:
+        application_id = f"app_{uuid.uuid4().hex[:10]}"
+        session.add(
+            Application(
+                id=application_id,
+                name="Phase 6 test",
+                description="",
+                workspace_key="test",
+                repository_revision="a" * 40,
+            )
         )
-    )
-    await session.commit()
+        await session.commit()
+    else:
+        app = await session.get(Application, application_id)
+        if app is None:
+            session.add(
+                Application(
+                    id=application_id,
+                    name="Phase 6 test",
+                    description="",
+                    workspace_key="test",
+                    repository_revision="a" * 40,
+                )
+            )
+        else:
+            app.repository_revision = "a" * 40
+        await session.commit()
     blob_store = ContentAddressedBlobStore(tmp_path / "blobs")
     store = ManagerDiagnosisStore(session, blob_store)
     repository = await store.register_repository(application_id=application_id, slug="test-repo")
@@ -170,7 +193,8 @@ async def _registered_incident(
         revision_id=revision.revision_id,
         snapshot_id=revision.snapshot_id,
     )
-    await manager.start_run(incident.id, "test")
+    if start_run:
+        await manager.start_run(incident.id, "test")
     return incident, revision.revision_id, store, blob_store
 
 
@@ -211,6 +235,7 @@ async def test_successful_worker_result_is_atomically_accepted_with_provenance(
 ) -> None:
     incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
     worker = _Worker()
+    worker.session_to_check = db_session
     result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
         incident_id=incident.id,
         worker=worker,

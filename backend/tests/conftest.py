@@ -1,12 +1,14 @@
 """Test fixtures and conftest."""
+
 from __future__ import annotations
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.db.models import Base
+from app.db.models import Application, Base
 from app.db.session import get_db
 from app.main import app
 
@@ -22,8 +24,25 @@ async def db_engine():
         "sqlite+aiosqlite:///:memory:",
         connect_args={"check_same_thread": False},
     )
+    from app.db.session import _enable_sqlite_foreign_keys
+
+    event.listen(engine.sync_engine, "connect", _enable_sqlite_foreign_keys)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    async with async_sessionmaker(bind=engine, expire_on_commit=False)() as setup_session:
+        setup_session.add(
+            Application(
+                id="app_demo",
+                name="Registration API",
+                description="Demo app",
+                workspace_key="local_registration_demo",
+                repository_revision="abc123",
+                monitoring_enabled=True,
+                status="degraded",
+                supported_errors='["NullReferenceError","ValidationError"]',
+            )
+        )
+        await setup_session.commit()
     yield engine
     await engine.dispose()
 
@@ -38,25 +57,15 @@ async def db_session(db_engine):
 @pytest_asyncio.fixture
 async def client(db_session):
     """AsyncClient with in-memory SQLite database override."""
+
     async def override_get_db():
         yield db_session
 
     app.dependency_overrides[get_db] = override_get_db
 
-    # Seed demo app
-    import json
+    # Seed demo settings; the application row is created by the database fixture.
+    from app.db.models import Setting
 
-    from app.db.models import Application, Setting
-    db_session.add(Application(
-        id="app_demo",
-        name="Registration API",
-        description="Demo app",
-        workspace_key="local_registration_demo",
-        repository_revision="abc123",
-        monitoring_enabled=True,
-        status="degraded",
-        supported_errors=json.dumps(["NullReferenceError", "ValidationError"]),
-    ))
     db_session.add(Setting(key="monitoring_interval_seconds", value_json="5"))
     db_session.add(Setting(key="max_candidate_revisions", value_json="2"))
     await db_session.commit()
@@ -66,7 +75,10 @@ async def client(db_session):
     async with AsyncClient(
         transport=ASGITransport(app=app),
         base_url="http://test",
-        cookies={"sentinel_session": create_session_token("demo_reviewer"), "csrf_token": "test_csrf"},
+        cookies={
+            "sentinel_session": create_session_token("demo_reviewer", role="reviewer"),
+            "csrf_token": "test_csrf",
+        },
         headers={"X-CSRF-Token": "test_csrf"},
     ) as ac:
         yield ac

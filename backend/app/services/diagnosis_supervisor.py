@@ -155,17 +155,6 @@ class DiagnosisSupervisor:
                 return self._to_admission_dto(existing_idem)
 
         reg = await self.resolve_incident_registration(incident)
-        # Verify manifest integrity before admitting worker invocation.
-        await self.store.read_registered_manifest(
-            ManifestReadRequest(
-                application_id=reg.application_id,
-                repository_id=reg.repository_id,
-                revision_id=reg.id,
-                repository_revision=reg.repository_revision,
-                snapshot_id=reg.snapshot_id,
-            )
-        )
-
         now = datetime.now(UTC)
         settings = get_settings()
         stage_deadline = _ensure_aware_utc(
@@ -247,7 +236,35 @@ class DiagnosisSupervisor:
             await self.session.rollback()
             raise ConflictError("Concurrent active Diagnosis invocation already exists for this run.") from exc
 
-        return self._to_admission_dto(inv)
+        admission = self._to_admission_dto(inv)
+        # Admission is durable before authoritative manifest/artifact loading.
+        # If metadata validation fails, fence the invocation and workflow through
+        # the same terminal path used for worker failures.
+        try:
+            await self.store.read_registered_manifest(
+                ManifestReadRequest(
+                    application_id=admission.application_id,
+                    repository_id=admission.repository_id,
+                    revision_id=admission.revision_id,
+                    repository_revision=admission.repository_revision,
+                    snapshot_id=admission.snapshot_id,
+                )
+            )
+        except Exception as exc:
+            await self.mark_invocation_failed(
+                admission,
+                status="failed",
+                failure_kind=DiagnosisFailureKind.CONTEXT,
+                error_code="REGISTERED_MANIFEST_INVALID",
+                error_message="Registered Diagnosis manifest failed integrity validation.",
+            )
+            await self._transition_failure_state(
+                admission,
+                target_state="manual_review",
+                reason="Registered Diagnosis manifest failed integrity validation.",
+            )
+            raise ConflictError("Registered Diagnosis manifest failed integrity validation.") from exc
+        return admission
 
     @staticmethod
     def _to_admission_dto(inv: DiagnosisInvocation) -> InvocationAdmissionDTO:
@@ -340,10 +357,23 @@ class DiagnosisSupervisor:
 
     async def cancel_run_invocations(self, run_id: str, reason: str = "Cancelled by user.") -> int:
         now = datetime.now(UTC)
+        invocation_ids = list(
+            (
+                await self.session.scalars(
+                    select(DiagnosisInvocation.invocation_id).where(
+                        DiagnosisInvocation.run_id == run_id,
+                        DiagnosisInvocation.status.in_(list(_ACTIVE_INVOCATION_STATUSES)),
+                    )
+                )
+            ).all()
+        )
+        if not invocation_ids:
+            return 0
         res = await self.session.execute(
             update(DiagnosisInvocation)
             .where(
-                DiagnosisInvocation.run_id == run_id,
+                DiagnosisInvocation.invocation_id.in_(invocation_ids),
+                DiagnosisInvocation.is_current.is_(True),
                 DiagnosisInvocation.status.in_(list(_ACTIVE_INVOCATION_STATUSES)),
             )
             .values(
@@ -354,6 +384,21 @@ class DiagnosisSupervisor:
                 updated_at=now,
             )
         )
+        cancelled_ids = invocation_ids if res.rowcount == len(invocation_ids) else []
+        if cancelled_ids:
+            await self.session.execute(
+                update(AgentExecution)
+                .where(
+                    AgentExecution.invocation_id.in_(cancelled_ids),
+                    AgentExecution.run_id == run_id,
+                    AgentExecution.status == "running",
+                )
+                .values(
+                    status="error",
+                    completed_at=now,
+                    error_json=json.dumps({"failure_kind": "cancelled", "error": reason}),
+                )
+            )
         await self.session.flush()
         return int(res.rowcount or 0)
 
@@ -368,10 +413,20 @@ class DiagnosisSupervisor:
         duration_ms: int = 0,
     ) -> None:
         now = datetime.now(UTC)
-        await self.session.execute(
+        inv_result = await self.session.execute(
             update(DiagnosisInvocation)
             .where(
                 DiagnosisInvocation.invocation_id == admission.invocation_id,
+                DiagnosisInvocation.execution_id == admission.execution_id,
+                DiagnosisInvocation.run_id == admission.run_id,
+                DiagnosisInvocation.incident_id == admission.incident_id,
+                DiagnosisInvocation.application_id == admission.application_id,
+                DiagnosisInvocation.repository_id == admission.repository_id,
+                DiagnosisInvocation.revision_id == admission.revision_id,
+                DiagnosisInvocation.repository_revision == admission.repository_revision,
+                DiagnosisInvocation.snapshot_id == admission.snapshot_id,
+                DiagnosisInvocation.attempt_number == admission.attempt_number,
+                DiagnosisInvocation.is_current.is_(True),
                 DiagnosisInvocation.status.in_(list(_ACTIVE_INVOCATION_STATUSES)),
             )
             .values(
@@ -383,9 +438,40 @@ class DiagnosisSupervisor:
                 updated_at=now,
             )
         )
-        await self.session.execute(
+        if inv_result.rowcount != 1:
+            existing_inv = await self.session.scalar(
+                select(DiagnosisInvocation).where(DiagnosisInvocation.invocation_id == admission.invocation_id)
+            )
+            if existing_inv is not None and existing_inv.status in {"cancelled", "superseded"}:
+                await self.session.execute(
+                    update(AgentExecution)
+                    .where(
+                        AgentExecution.id == admission.execution_id,
+                        AgentExecution.invocation_id == admission.invocation_id,
+                        AgentExecution.status == "running",
+                    )
+                    .values(
+                        status="error",
+                        completed_at=now,
+                        duration_ms=duration_ms,
+                        error_json=json.dumps(
+                            {
+                                "failure_kind": existing_inv.status,
+                                "error_code": error_code,
+                                "error": error_message or existing_inv.status,
+                            }
+                        ),
+                    )
+                )
+                await self.session.commit()
+            return
+        execution_cas = await self.session.execute(
             update(AgentExecution)
-            .where(AgentExecution.id == admission.execution_id)
+            .where(
+                AgentExecution.id == admission.execution_id,
+                AgentExecution.invocation_id == admission.invocation_id,
+                AgentExecution.status == "running",
+            )
             .values(
                 status="error",
                 completed_at=now,
@@ -399,6 +485,9 @@ class DiagnosisSupervisor:
                 ),
             )
         )
+        if execution_cas.rowcount != 1:
+            await self.session.rollback()
+            return
         await self.session.commit()
 
     async def accept_diagnosis_atomically(
@@ -464,6 +553,11 @@ class DiagnosisSupervisor:
                     DiagnosisInvocation.execution_id == admission.execution_id,
                     DiagnosisInvocation.run_id == admission.run_id,
                     DiagnosisInvocation.incident_id == admission.incident_id,
+                    DiagnosisInvocation.application_id == admission.application_id,
+                    DiagnosisInvocation.repository_id == admission.repository_id,
+                    DiagnosisInvocation.revision_id == admission.revision_id,
+                    DiagnosisInvocation.repository_revision == admission.repository_revision,
+                    DiagnosisInvocation.snapshot_id == admission.snapshot_id,
                     DiagnosisInvocation.attempt_number == admission.attempt_number,
                     DiagnosisInvocation.is_current.is_(True),
                     DiagnosisInvocation.cancel_requested.is_(False),
@@ -583,9 +677,14 @@ class DiagnosisSupervisor:
             self.session.add(diag)
             self.session.add(provenance)
 
-            await self.session.execute(
+            execution_cas = await self.session.execute(
                 update(AgentExecution)
-                .where(AgentExecution.id == admission.execution_id)
+                .where(
+                    AgentExecution.id == admission.execution_id,
+                    AgentExecution.run_id == admission.run_id,
+                    AgentExecution.invocation_id == admission.invocation_id,
+                    AgentExecution.status == "running",
+                )
                 .values(
                     status="completed" if outcome.status == "completed" else "error",
                     completed_at=now,
@@ -598,6 +697,8 @@ class DiagnosisSupervisor:
                     ),
                 )
             )
+            if execution_cas.rowcount != 1:
+                raise ConflictError("Diagnosis execution changed before result acceptance.")
             self.session.add(
                 IncidentEvent(
                     incident_id=admission.incident_id,
@@ -658,12 +759,20 @@ class DiagnosisSupervisor:
                 )
 
             if not await self.is_invocation_current(admission, lease_owner=lease_owner, job_id=job_id):
+                expired = datetime.now(UTC) >= _ensure_aware_utc(admission.deadline_at)
+                terminal_status = "timed_out" if expired else "cancelled"
                 await self.mark_invocation_failed(
                     admission,
-                    status="cancelled",
-                    failure_kind=DiagnosisFailureKind.CANCELLED,
+                    status=terminal_status,
+                    failure_kind=DiagnosisFailureKind.DEADLINE if expired else DiagnosisFailureKind.CANCELLED,
                     error_message="Diagnosis invocation was cancelled or superseded before dispatch.",
                 )
+                if expired:
+                    return await self._transition_failure_state(
+                        admission,
+                        target_state="timed_out",
+                        reason="Diagnosis deadline expired before dispatch.",
+                    )
                 return {"stage": "diagnosing", "status": "cancelled", "invocation_id": admission.invocation_id}
 
             if not await self.mark_running(admission):
@@ -719,6 +828,10 @@ class DiagnosisSupervisor:
                 source_log=incident.source_log,
                 source_log_artifact_id=incident.source_log_artifact_id,
             )
+
+            # Reader construction and context loading may open an operational read
+            # transaction. End it before handing control to model inference.
+            await self.session.commit()
 
             remaining = (_ensure_aware_utc(admission.deadline_at) - datetime.now(UTC)).total_seconds()
             if remaining <= 0:
@@ -779,13 +892,21 @@ class DiagnosisSupervisor:
                 )
 
             if not await self.is_invocation_current(admission, lease_owner=lease_owner, job_id=job_id):
+                expired = datetime.now(UTC) >= _ensure_aware_utc(admission.deadline_at)
+                terminal_status = "timed_out" if expired else "cancelled"
                 await self.mark_invocation_failed(
                     admission,
-                    status="cancelled",
-                    failure_kind=DiagnosisFailureKind.CANCELLED,
+                    status=terminal_status,
+                    failure_kind=DiagnosisFailureKind.DEADLINE if expired else DiagnosisFailureKind.CANCELLED,
                     error_message="Diagnosis invocation became stale or cancelled during execution.",
                     duration_ms=outcome.duration_ms,
                 )
+                if expired:
+                    return await self._transition_failure_state(
+                        admission,
+                        target_state="timed_out",
+                        reason="Diagnosis deadline expired before result acceptance.",
+                    )
                 return {"stage": "diagnosing", "status": "cancelled", "invocation_id": admission.invocation_id}
 
             if outcome.failure_kind is not None:
@@ -920,16 +1041,42 @@ class DiagnosisSupervisor:
         reason: str,
     ) -> dict[str, Any]:
         now = datetime.now(UTC)
-        await self.session.execute(
+        expected_invocation_status = {
+            "timed_out": "timed_out",
+            "cancelled": "cancelled",
+        }.get(target_state, "failed")
+        invocation_cas = await self.session.execute(
+            update(DiagnosisInvocation)
+            .where(
+                DiagnosisInvocation.invocation_id == admission.invocation_id,
+                DiagnosisInvocation.execution_id == admission.execution_id,
+                DiagnosisInvocation.run_id == admission.run_id,
+                DiagnosisInvocation.incident_id == admission.incident_id,
+                DiagnosisInvocation.attempt_number == admission.attempt_number,
+                DiagnosisInvocation.application_id == admission.application_id,
+                DiagnosisInvocation.revision_id == admission.revision_id,
+                DiagnosisInvocation.repository_revision == admission.repository_revision,
+                DiagnosisInvocation.snapshot_id == admission.snapshot_id,
+                DiagnosisInvocation.status == expected_invocation_status,
+                DiagnosisInvocation.is_current.is_(False),
+                DiagnosisInvocation.superseded_by_invocation_id.is_(None),
+            )
+            .values(updated_at=now)
+        )
+        if invocation_cas.rowcount != 1:
+            await self.session.rollback()
+            return {"stage": "diagnosing", "status": "stale", "invocation_id": admission.invocation_id}
+        run_cas = await self.session.execute(
             update(IncidentRun)
             .where(
                 IncidentRun.id == admission.run_id,
+                IncidentRun.incident_id == admission.incident_id,
                 IncidentRun.state == "diagnosing",
                 IncidentRun.finished_at.is_(None),
             )
             .values(state=target_state, finished_at=now, last_error=reason)
         )
-        await self.session.execute(
+        incident_cas = await self.session.execute(
             update(Incident)
             .where(
                 Incident.id == admission.incident_id,
@@ -938,6 +1085,9 @@ class DiagnosisSupervisor:
             )
             .values(status=target_state, current_stage=target_state, updated_at=now)
         )
+        if run_cas.rowcount != 1 or incident_cas.rowcount != 1:
+            await self.session.rollback()
+            return {"stage": "diagnosing", "status": "stale", "invocation_id": admission.invocation_id}
         self.session.add(
             IncidentEvent(
                 incident_id=admission.incident_id,
