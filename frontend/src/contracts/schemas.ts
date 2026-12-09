@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+const isoDateTime = z.iso.datetime({ local: true, offset: true });
+
 export const agentTypeSchema = z.enum([
   'manager',
   'monitoring',
@@ -72,8 +74,8 @@ export const incidentSchema = z.object({
   current_stage: z.string(),
   repository_revision: z.string(),
   active_run_id: z.string().nullable(),
-  detected_at: z.iso.datetime(),
-  resolved_at: z.iso.datetime().nullable(),
+  detected_at: isoDateTime,
+  resolved_at: isoDateTime.nullable(),
 });
 export const evidenceSchema = z.object({
   file_path: z.string(),
@@ -135,7 +137,8 @@ export const decisionSchema = approvalRequestSchema.extend({
   id: z.string(),
   incident_id: z.string(),
   actor_id: z.string(),
-  decided_at: z.iso.datetime(),
+  comment: z.string().max(2000).nullish(),
+  decided_at: isoDateTime,
 });
 export const attemptSchema = z.object({
   id: z.string(),
@@ -144,7 +147,7 @@ export const attemptSchema = z.object({
   before_revision: z.string(),
   after_revision: z.string().nullable(),
   status: z.enum(['applying', 'verifying', 'resolved', 'unresolved']),
-  applied_at: z.iso.datetime(),
+  applied_at: isoDateTime,
   restore_status: z.enum(['not_needed', 'restored', 'manual_action']),
 });
 export const verificationSchema = z.object({
@@ -164,7 +167,7 @@ export const reportSchema = z.object({
   report_artifact_id: z.string(),
   summary: z.string(),
   limitations: z.array(z.string()),
-  generated_at: z.iso.datetime(),
+  generated_at: isoDateTime,
 });
 export const incidentDetailSchema = incidentSchema.extend({
   source_log: z.string(),
@@ -183,12 +186,12 @@ export const incidentDetailSchema = incidentSchema.extend({
 export const eventSchema = z.object({
   id: z.string(),
   incident_id: z.string(),
-  run_id: z.string(),
+  run_id: z.string().nullable(),
   event_type: z.string(),
   actor_type: z.enum(['agent', 'human', 'system']),
   actor_id: z.string(),
   payload: z.record(z.string(), z.unknown()),
-  occurred_at: z.iso.datetime(),
+  occurred_at: isoDateTime,
 });
 export const executionSchema = z.object({
   schema_version: z.literal('1.0'),
@@ -197,7 +200,7 @@ export const executionSchema = z.object({
   stage: z.string(),
   agent_type: agentTypeSchema,
   status: z.enum(['idle', 'running', 'completed', 'error', 'offline']),
-  created_at: z.iso.datetime(),
+  created_at: isoDateTime,
   input_revision: z.string(),
   error: z.string().nullable(),
 });
@@ -223,7 +226,7 @@ export const summarySchema = z.object({
   active_agents: z.number(),
   current_runs: z.number(),
   agent_statuses: z.array(agentSchema),
-  last_updated: z.iso.datetime(),
+  last_updated: isoDateTime,
 });
 export const settingsSchema = z.object({
   monitoring_interval_seconds: z.number().int().min(3).max(60),
