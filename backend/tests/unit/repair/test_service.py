@@ -61,9 +61,7 @@ class OfflineResolver:
     def __init__(self, *files: tuple[str, bytes]) -> None:
         self.files = files
 
-    async def resolve(
-        self, application_id: str, incident_id: str, run_id: str
-    ) -> TrustedSnapshot:
+    async def resolve(self, application_id: str, incident_id: str, run_id: str) -> TrustedSnapshot:
         assert (application_id, incident_id, run_id) == (
             "app_demo",
             "inc_001",
@@ -74,9 +72,7 @@ class OfflineResolver:
             "inc_001",
             "run_001",
             "abc123",
-            tuple(
-                SnapshotFile(path, data, "regular", True) for path, data in self.files
-            ),
+            tuple(SnapshotFile(path, data, "regular", True) for path, data in self.files),
             tuple(path for path, _ in self.files),
         )
 
@@ -94,7 +90,8 @@ def test_mock_workflow_returns_verified_proposal(
         async def complete(self, prompt: RepairPrompt) -> str:
             assert "Wrong default" in prompt.user
             assert "return None" in prompt.user
-            assert "exactly two fields" in prompt.system
+            assert "exactly two string fields, diff and rationale, and no other fields" in prompt.system
+            assert "must end with an LF (\\n in JSON)" in prompt.system
             return await super().complete(prompt)
 
     agent: RepairAgent = RepairAgentService(
@@ -153,9 +150,7 @@ def test_extracts_multiple_files_without_treating_hunk_text_as_headers(
     [
         "invalid JSON",
         "[]",
-        json.dumps(
-            {"diff": DIFF, "rationale": RATIONALE, "verification_status": "verified"}
-        ),
+        json.dumps({"diff": DIFF, "rationale": RATIONALE, "verification_status": "verified"}),
         json.dumps({"diff": DIFF, "rationale": RATIONALE, "patch_hash": "forged"}),
         json.dumps({"diff": DIFF, "rationale": RATIONALE, "base_revision": "forged"}),
         json.dumps({"diff": DIFF}),
@@ -165,9 +160,7 @@ def test_extracts_multiple_files_without_treating_hunk_text_as_headers(
         json.dumps({"diff": DIFF, "rationale": "   "}),
         json.dumps({"diff": DIFF, "rationale": "a" * 2_001}),
         json.dumps({"diff": "no patch headers", "rationale": RATIONALE}),
-        json.dumps(
-            {"diff": "--- a/example.py\n+++ b/example.py\n", "rationale": RATIONALE}
-        ),
+        json.dumps({"diff": "--- a/example.py\n+++ b/example.py\n", "rationale": RATIONALE}),
         '{"diff":"","diff":' + json.dumps(DIFF) + ',"rationale":"duplicate"}',
     ],
 )
@@ -188,26 +181,47 @@ def test_rejects_invalid_providers_responses(
     ["", None, " " * 512_001, {"diff": DIFF}],
     ids=["empty", "missing", "oversized", "non-text"],
 )
-def test_invalid_provider_payload(
-    repair_request: RepairRequest, resolver: OfflineResolver, data: object
-) -> None:
-    agent = RepairAgentService(
-        MockProvider(cast(str, data)), snapshot_resolver=resolver
-    )
+def test_invalid_provider_payload(repair_request: RepairRequest, resolver: OfflineResolver, data: object) -> None:
+    agent = RepairAgentService(MockProvider(cast(str, data)), snapshot_resolver=resolver)
     result = asyncio.run(agent.propose(repair_request))
     assert isinstance(result, RepairError)
     assert result.code == RepairErrorCode.INVALID_PROPOSAL
 
 
-@pytest.mark.parametrize("payload", [{}, None, {"run_id": "private wrong run"}])
-def test_invalid_runtime_request(
-    repair_request: RepairRequest, payload: dict[str, str] | None
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        ("private-non-json", "invalid_json"),
+        ('{"private-key":1,"private-key":2}', "duplicate_json_field"),
+        ('{"diff":"private"}', "missing_response_field"),
+        (json.dumps({"diff": DIFF, "rationale": RATIONALE, "private-key": "secret"}), "unexpected_response_field"),
+        (json.dumps({"diff": "", "rationale": "private"}), "invalid_diff_field"),
+        (json.dumps({"diff": DIFF, "rationale": 1}), "invalid_rationale_field"),
+        (json.dumps({"diff": DIFF[:-1], "rationale": RATIONALE}), "missing_final_lf"),
+        (
+            json.dumps({"diff": DIFF.replace("return None", "private source"), "rationale": RATIONALE}),
+            "hunk_source_mismatch",
+        ),
+        (json.dumps({"diff": DIFF.replace("example.py", "private.py"), "rationale": RATIONALE}), "unauthorized_file"),
+        (
+            json.dumps({"diff": DIFF.replace("@@ -1 +1 @@", "@@ -1 +2 @@"), "rationale": RATIONALE}),
+            "hunk_range_mismatch",
+        ),
+    ],
+)
+def test_invalid_proposal_diagnostic_is_fixed_and_sanitized(
+    repair_request: RepairRequest, resolver: OfflineResolver, response: str, reason: str
 ) -> None:
-    request = (
-        repair_request.model_copy(update=payload)
-        if payload
-        else cast(RepairRequest, payload)
-    )
+    agent = RepairAgentService(MockProvider(response), snapshot_resolver=resolver)
+    result = asyncio.run(agent.propose(repair_request))
+    assert isinstance(result, RepairError)
+    assert result.code == RepairErrorCode.INVALID_PROPOSAL
+    assert result.message == f"The provider did not return a usable repair proposal ({reason})."
+
+
+@pytest.mark.parametrize("payload", [{}, None, {"run_id": "private wrong run"}])
+def test_invalid_runtime_request(repair_request: RepairRequest, payload: dict[str, str] | None) -> None:
+    request = repair_request.model_copy(update=payload) if payload else cast(RepairRequest, payload)
     result = asyncio.run(RepairAgentService(MockProvider()).propose(request))
     assert isinstance(result, RepairError)
     assert result.code == RepairErrorCode.INVALID_INPUT
@@ -258,9 +272,7 @@ def test_manual_review_skips_the_provider(repair_request: RepairRequest) -> None
 
     request = repair_request.model_copy(
         update={
-            "diagnosis": repair_request.diagnosis.model_copy(
-                update={"status": "manual_review"}
-            ),
+            "diagnosis": repair_request.diagnosis.model_copy(update={"status": "manual_review"}),
         }
     )
     result = asyncio.run(RepairAgentService(UnexpectedProvider()).propose(request))
@@ -275,9 +287,7 @@ def test_provider_failure_returns_a_typed_error(
     code: ProviderErrorCode,
     resolver: OfflineResolver,
 ) -> None:
-    agent = RepairAgentService(
-        MockProvider(error_code=code), snapshot_resolver=resolver
-    )
+    agent = RepairAgentService(MockProvider(error_code=code), snapshot_resolver=resolver)
 
     result = asyncio.run(agent.propose(repair_request))
 

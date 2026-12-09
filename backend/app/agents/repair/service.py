@@ -14,7 +14,7 @@ from .models import (
     RepairRequest,
     RepairResult,
 )
-from .patch_validation import changed_files
+from .patch_validation import PatchError, changed_files
 from .prompt import build_prompt
 from .provider import LLMProvider, ProviderError
 
@@ -46,9 +46,7 @@ class RepairAgentService:
         try:
             try:
                 # Revalidate fields that callers may have changed with model_copy.
-                request = RepairRequest.model_validate(
-                    request.model_dump(warnings=False)
-                )
+                request = RepairRequest.model_validate(request.model_dump(warnings=False))
             except ValidationError:
                 return _invalid_request()
             return await self._propose(request)
@@ -84,18 +82,40 @@ class RepairAgentService:
                 message=f"Repair provider failed ({error.code.value}).",
             )
 
+        if not isinstance(response, str):
+            return _invalid_proposal("response_not_text")
+        if len(response) > _MAX_RESPONSE_CHARS:
+            return _invalid_proposal("response_too_large")
         try:
-            if not isinstance(response, str) or len(response) > _MAX_RESPONSE_CHARS:
-                raise ValueError("Invalid provider response")
             data = json.loads(response, object_pairs_hook=_unique_fields)
+        except _DuplicateField:
+            return _invalid_proposal("duplicate_json_field")
+        except (ValueError, RecursionError):
+            return _invalid_proposal("invalid_json")
+
+        try:
             proposal = _ModelProposal.model_validate(data)
+        except ValidationError as error:
+            issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
+            if issue["type"] == "missing":
+                return _invalid_proposal("missing_response_field")
+            if issue["type"] == "extra_forbidden":
+                return _invalid_proposal("unexpected_response_field")
+            if issue["loc"] == ("diff",):
+                return _invalid_proposal("invalid_diff_field")
+            if issue["loc"] == ("rationale",):
+                return _invalid_proposal("invalid_rationale_field")
+            return _invalid_proposal("invalid_response_fields")
+        except (ValueError, RecursionError):
+            return _invalid_proposal("invalid_response_fields")
+
+        try:
             patch_bytes = proposal.diff.encode("utf-8")
             paths = changed_files(patch_bytes, sources)
+        except PatchError as error:
+            return _invalid_proposal(error.reason)
         except (ValueError, RecursionError):
-            return RepairError(
-                code=RepairErrorCode.INVALID_PROPOSAL,
-                message="The provider did not return a usable repair proposal.",
-            )
+            return _invalid_proposal("invalid_diff_encoding")
 
         return RepairProposal(
             verification_status="verified",
@@ -121,10 +141,21 @@ def _internal_error() -> RepairError:
     )
 
 
+def _invalid_proposal(reason: str) -> RepairError:
+    return RepairError(
+        code=RepairErrorCode.INVALID_PROPOSAL,
+        message=f"The provider did not return a usable repair proposal ({reason}).",
+    )
+
+
+class _DuplicateField(ValueError):
+    pass
+
+
 def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     fields: dict[str, object] = {}
     for name, value in pairs:
         if name in fields:
-            raise ValueError("Duplicate JSON field")
+            raise _DuplicateField("Duplicate JSON field")
         fields[name] = value
     return fields

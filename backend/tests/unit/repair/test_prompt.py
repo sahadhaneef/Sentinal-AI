@@ -15,6 +15,7 @@ from backend.app.agents.repair import (
 from backend.app.agents.repair import (
     TestingFeedback as Feedback,
 )
+from backend.app.agents.repair.patch_validation import changed_files
 from backend.app.agents.repair.prompt import MAX_CONTEXT_BYTES, build_prompt
 
 DIGEST = "sha256:" + "a" * 64
@@ -67,11 +68,7 @@ def _request(text: str = INJECTED_TEXT) -> RepairRequest:
             patch_hash=DIGEST,
             base_revision="abc123",
             status="failed",
-            checks=(
-                CheckFeedback(
-                    name="unit test", status="failed", exit_code=1, evidence=text
-                ),
-            ),
+            checks=(CheckFeedback(name="unit test", status="failed", exit_code=1, evidence=text),),
         ),
     )
 
@@ -87,6 +84,19 @@ def test_prompt_separates_data_and_selects_relevant_source() -> None:
     assert data["source"][0]["start_line"] == 95
     assert INJECTED_TEXT in data["source"][0]["excerpt"]
     assert "UNRELATED CONTENT" not in prompt.user
+
+
+def test_prompt_embeds_a_valid_generic_diff() -> None:
+    prompt = build_prompt(_request())
+    _, marker, example = prompt.system.partition(
+        "Generic diff example for format only. Do not copy its path or contents.\n"
+    )
+
+    assert marker
+    assert changed_files(
+        example.encode("utf-8"), {"example_settings.py": b"theme = 'light'\nshow_labels = False\n"}
+    ) == ("example_settings.py",)
+    assert "example_settings.py" not in prompt.user
 
 
 def test_budget_accounts_for_json_escaping() -> None:
