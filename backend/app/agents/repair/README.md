@@ -108,3 +108,35 @@ enforce application and run authorization, and preserve candidate identity
 through persistence and orchestration. Testing owns isolated execution and
 functional checks, and controlled Apply owns original-application writes after
 human approval. Reporting owns the incident report.
+
+
+## Shared Manager backend
+
+The existing FastAPI lifespan registers Repair when
+`REPAIR_SNAPSHOT_POLICY_ENTRYPOINT=module.path:callable` is configured.
+Groq is declared in the optional `repair` dependency group. For the backend setup
+that installs packages individually, install `groq>=1.7,<2` and export
+`GROQ_API_KEY` and `GROQ_MODEL` into the process environment. Offline tests
+inject an adapter with a mock provider.
+
+The async policy receives `(RegisteredRevisionDTO, incident_id, run_id)`.
+It returns a tuple of exact manifest paths only after authorizing those edits
+and verifying capture-time regular-file and safe-ancestry evidence for this
+application, repository, revision, snapshot and manifest digest. An absent,
+denied or inconclusive decision must return an empty tuple or raise.
+The ordinary Diagnosis manifest records byte identity and does not establish
+path provenance or authorization. The deployment must supply the evidence
+and policy. Integration reads bytes through the existing manifest and blob
+store and finishes the database transaction before model inference.
+
+Verified candidates store the exact diff and digest. An immutable diff
+artifact distinguishes the verified handoff from legacy demo artifacts.
+Testing must be real and must return candidate ID, hash and base revision.
+Repair retries use bound failed-check statuses and exit codes, with raw test
+evidence excluded from the provider prompt. The Manager blocks Controlled
+Apply for these candidates pending owner review of exact-byte handling.
+
+Run the combined offline tests from the integration worktree root with
+`PYTHONPATH` including both that root and its `backend` directory. Use
+`python -B -m pytest -p no:cacheprovider backend/tests/test_repair_integration.py backend/tests/unit/repair`
+in the environment with the common backend test dependencies installed.

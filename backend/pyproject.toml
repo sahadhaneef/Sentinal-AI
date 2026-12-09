@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
-    "sqlalchemy>=2.0",
+    "sqlalchemy[asyncio]>=2.0",
     "alembic>=1.13",
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
@@ -21,6 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+repair = ["groq>=1.7,<2"]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",
