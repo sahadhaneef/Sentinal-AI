@@ -291,17 +291,20 @@ class ReportingAgent:
             limitations.append("Verification evidence is unavailable.")
 
         # Explain incomplete or mismatched repair/testing evidence.
-        if repair is not None and testing is not None:
-            if (
+        if (
+            repair is not None
+            and testing is not None
+            and (
                 not repair.candidate_id
                 or not repair.patch_hash
                 or testing.candidate_id != repair.candidate_id
                 or testing.patch_hash != repair.patch_hash
-            ):
-                limitations.append(
-                    "Testing and repair evidence are not fully linked "
-                    "to the same candidate and patch."
-                )
+            )
+        ):
+            limitations.append(
+                "Testing and repair evidence are not fully linked "
+                "to the same candidate and patch."
+            )
 
         # Explain missing verification evidence references.
         if verification is not None and not (

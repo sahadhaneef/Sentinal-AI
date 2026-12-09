@@ -26,7 +26,7 @@ def ensure_utc_datetime(value: datetime | str) -> datetime:
     elif isinstance(value, datetime):
         dt = value
     else:
-        raise ValueError("Timestamp must be a valid ISO 8601 datetime.")
+        raise ValueError("Timestamp must be a valid ISO 8601 datetime.")  # noqa: TRY004
 
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError("Timestamp must include timezone information.")

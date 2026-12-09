@@ -146,8 +146,10 @@ class MonitoringAgent:
             ),
             # Key-value secrets
             (
-                r"(?i)\b(password|passwd|api[_-]?key|secret|client[_-]?secret|private[_-]?key|access[_-]?token|token)"
-                r"(\s*[:=]\s*)[^\s,;&]+",
+                (
+                    r"(?i)\b(password|passwd|api[_-]?key|secret|client[_-]?secret|private[_-]?key|access[_-]?token|token)"
+                    r"(\s*[:=]\s*)[^\s,;&]+"
+                ),
                 r"\1\2[REDACTED]",
             ),
             # Email addresses
