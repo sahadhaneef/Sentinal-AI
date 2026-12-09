@@ -1,0 +1,424 @@
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agents.registry import AgentType, get_registry
+from app.core.errors import ConflictError
+from app.db.models import (
+    AgentExecution,
+    Application,
+    Artifact,
+    Diagnosis,
+    DiagnosisInvocation,
+    DiagnosisProvenance,
+    Incident,
+    IncidentRun,
+    RegisteredRevision,
+    SourceManifestEntry,
+)
+from app.diagnosis.contracts import (
+    ArtifactMetadataRequest,
+    EvidenceCitationDTO,
+    ManifestReadRequest,
+    RegisteredRevisionRequest,
+    ScopedSourceFileReadRequest,
+    parse_source_manifest,
+)
+from app.diagnosis.repository import ManagerDiagnosisStore
+from app.diagnosis.worker import (
+    DiagnosisFailureKind,
+    DiagnosisReadersBundle,
+    TrustedDiagnosisContext,
+    TrustedDiagnosisOutcome,
+)
+from app.services.blob_store import ContentAddressedBlobStore
+from app.services.diagnosis_supervisor import DiagnosisSupervisor
+from app.services.manager import ManagerAgent
+
+pytestmark = pytest.mark.asyncio
+
+
+class _Worker:
+    worker_kind = "test_trusted_worker"
+
+    def __init__(self, *, failures: int = 0, supervisor: DiagnosisSupervisor | None = None):
+        self.failures = failures
+        self.calls = 0
+        self.supervisor = supervisor
+
+    async def diagnose(
+        self,
+        admission,
+        readers: DiagnosisReadersBundle,
+        context: TrustedDiagnosisContext,
+    ) -> TrustedDiagnosisOutcome:
+        self.calls += 1
+        if self.supervisor is not None:
+            await self.supervisor.cancel_run_invocations(admission.run_id, "test stale fence")
+        if self.calls <= self.failures:
+            return TrustedDiagnosisOutcome(
+                incident_id=admission.incident_id,
+                run_id=admission.run_id,
+                application_id=admission.application_id,
+                repository_revision=admission.repository_revision,
+                snapshot_id=admission.snapshot_id,
+                failure_kind=DiagnosisFailureKind.NETWORK,
+                error_code="TEMPORARY_NETWORK",
+                error_message="temporary failure",
+            )
+
+        readers.revisions.resolve_registered_revision(
+            RegisteredRevisionRequest(
+                application_id=admission.application_id,
+                repository_id=admission.repository_id,
+                revision_id=admission.revision_id,
+            )
+        )
+        manifest_request = ManifestReadRequest(
+            application_id=admission.application_id,
+            repository_id=admission.repository_id,
+            revision_id=admission.revision_id,
+            repository_revision=admission.repository_revision,
+            snapshot_id=admission.snapshot_id,
+        )
+        manifest_response = readers.manifests.read_registered_manifest(manifest_request)
+        manifest = parse_source_manifest(manifest_response.content_bytes)
+        entry = manifest.files[0]
+        source = readers.sources.read_scoped_source_file(
+            ScopedSourceFileReadRequest(
+                application_id=admission.application_id,
+                incident_id=admission.incident_id,
+                run_id=admission.run_id,
+                execution_id=admission.execution_id,
+                repository_id=admission.repository_id,
+                revision_id=admission.revision_id,
+                snapshot_id=admission.snapshot_id,
+                path=entry.path,
+                artifact_id=entry.artifact_id,
+                expected_sha256=entry.sha256,
+                expected_size_bytes=entry.size_bytes,
+                max_bytes=max(1, entry.size_bytes),
+            )
+        )
+        excerpt = source.content_bytes.decode("utf-8").splitlines()[0]
+        return TrustedDiagnosisOutcome(
+            status="completed",
+            outcome="diagnosed",
+            incident_id=context.incident_id,
+            run_id=context.run_id,
+            application_id=context.application_id,
+            repository_revision=context.repository_revision,
+            snapshot_id=admission.snapshot_id,
+            hypothesis="The test worker found the registered function.",
+            confidence_label="high",
+            uncertainty="Test fixture.",
+            suggested_direction="Review the function.",
+            evidence=[
+                EvidenceCitationDTO(
+                    repository_revision=admission.repository_revision,
+                    file_path=entry.path,
+                    artifact_id=entry.artifact_id,
+                    start_line=1,
+                    end_line=1,
+                    excerpt=excerpt,
+                )
+            ],
+        )
+
+
+async def _registered_incident(
+    session: AsyncSession,
+    tmp_path: Path,
+) -> tuple[Incident, str, ManagerDiagnosisStore, ContentAddressedBlobStore]:
+    application_id = f"app_{uuid.uuid4().hex[:10]}"
+    session.add(
+        Application(
+            id=application_id,
+            name="Phase 6 test",
+            description="",
+            workspace_key="test",
+            repository_revision="a" * 40,
+        )
+    )
+    await session.commit()
+    blob_store = ContentAddressedBlobStore(tmp_path / "blobs")
+    store = ManagerDiagnosisStore(session, blob_store)
+    repository = await store.register_repository(application_id=application_id, slug="test-repo")
+    revision = await store.register_immutable_revision(
+        application_id=application_id,
+        repository_id=repository.id,
+        repository_revision="a" * 40,
+        files={"src/example.py": b"def example():\n    return 1\n"},
+    )
+    manager = ManagerAgent(session)
+    incident, _ = await manager.create_or_deduplicate_incident(
+        application_id=application_id,
+        source_event_id=f"evt_{uuid.uuid4().hex[:8]}",
+        fingerprint=f"fp_{uuid.uuid4().hex[:12]}",
+        severity="medium",
+        error_type="TestError",
+        message="Phase 6 test incident",
+        source_log="",
+        repository_revision=revision.repository_revision,
+        repository_id=repository.id,
+        revision_id=revision.revision_id,
+        snapshot_id=revision.snapshot_id,
+    )
+    await manager.start_run(incident.id, "test")
+    return incident, revision.revision_id, store, blob_store
+
+
+async def test_admission_is_durable_idempotent_and_blocks_duplicate_current_invocation(
+    db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    supervisor = DiagnosisSupervisor(db_session, blob_store)
+    first = await supervisor.admit_invocation(
+        incident_id=incident.id,
+        worker_kind="test_trusted_worker",
+        idempotency_key="phase6-same-key",
+    )
+    replay = await supervisor.admit_invocation(
+        incident_id=incident.id,
+        worker_kind="test_trusted_worker",
+        idempotency_key="phase6-same-key",
+    )
+    assert replay.invocation_id == first.invocation_id
+    assert (
+        await db_session.scalar(
+            select(DiagnosisInvocation).where(DiagnosisInvocation.invocation_id == first.invocation_id)
+        )
+        is not None
+    )
+    with pytest.raises(ConflictError):
+        await supervisor.admit_invocation(
+            incident_id=incident.id,
+            worker_kind="test_trusted_worker",
+            idempotency_key="phase6-different-key",
+        )
+
+
+async def test_successful_worker_result_is_atomically_accepted_with_provenance(
+    db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    worker = _Worker()
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident.id,
+        worker=worker,
+    )
+    assert result["status"] == "awaiting_diagnosis_review"
+    diagnosis = await db_session.scalar(select(Diagnosis).where(Diagnosis.id == result["diagnosis_id"]))
+    assert diagnosis is not None and diagnosis.result_sha256 == result["diagnosis_sha256"]
+    assert diagnosis.review_status == "pending_review"
+    provenance = await db_session.scalar(
+        select(DiagnosisProvenance).where(DiagnosisProvenance.diagnosis_id == diagnosis.id)
+    )
+    invocation = await db_session.scalar(
+        select(DiagnosisInvocation).where(DiagnosisInvocation.invocation_id == result["invocation_id"])
+    )
+    execution = await db_session.scalar(select(AgentExecution).where(AgentExecution.id == invocation.execution_id))
+    assert provenance is not None and provenance.manifest_sha256
+    assert invocation.status == "accepted" and invocation.accepted_diagnosis_id == diagnosis.id
+    assert execution.status == "completed"
+
+    manager = ManagerAgent(db_session)
+    review_args = {
+        "incident_id": incident.id,
+        "diagnosis_id": diagnosis.id,
+        "run_id": diagnosis.run_id,
+        "repository_revision": diagnosis.repository_revision,
+        "decision": "approve",
+        "actor_id": "test_reviewer",
+        "actor_role": "reviewer",
+    }
+    with pytest.raises(ConflictError, match="digest"):
+        await manager.review_diagnosis(diagnosis_sha256="0" * 64, **review_args)
+    await manager.review_diagnosis(diagnosis_sha256=diagnosis.result_sha256, **review_args)
+    with pytest.raises(ConflictError, match="final human decision"):
+        await manager.review_diagnosis(diagnosis_sha256=diagnosis.result_sha256, **review_args)
+
+
+async def test_registry_worker_is_used_by_manager_supervised_stage(
+    db_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    monkeypatch.setattr("app.services.diagnosis_supervisor.ContentAddressedBlobStore", lambda: blob_store)
+    registry = get_registry()
+    original = registry.get(AgentType.DIAGNOSIS)
+    try:
+        registry.register_diagnosis_worker(_Worker())
+        result = await ManagerAgent(db_session).run_diagnosis_stage(incident.id)
+        assert result["status"] == "awaiting_diagnosis_review"
+        assert result["invocation_id"]
+        assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident.id)) is not None
+    finally:
+        registry.register(original)
+
+
+async def test_transient_failure_retries_once_with_new_fenced_invocation(
+    db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    worker = _Worker(failures=1)
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident.id,
+        worker=worker,
+    )
+    invocations = (
+        await db_session.scalars(
+            select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == incident.active_run_id)
+        )
+    ).all()
+    assert result["status"] == "awaiting_diagnosis_review"
+    assert worker.calls == 2
+    assert {item.attempt_number for item in invocations} == {1, 2}
+    assert {item.status for item in invocations} == {"failed", "accepted"}
+
+
+async def test_cancelled_worker_cannot_commit_a_stale_result(
+    db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    supervisor = DiagnosisSupervisor(db_session, blob_store)
+    result = await supervisor.execute_diagnosis(
+        incident_id=incident.id,
+        worker=_Worker(supervisor=supervisor),
+    )
+    assert result["status"] == "cancelled"
+    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident.id)) is None
+    invocation = await db_session.scalar(
+        select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == incident.active_run_id)
+    )
+    assert invocation.status == "cancelled" and invocation.cancel_requested
+
+
+async def test_manager_cancellation_marks_durable_invocation_cancelled(
+    db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    supervisor = DiagnosisSupervisor(db_session, blob_store)
+    admission = await supervisor.admit_invocation(incident_id=incident.id, worker_kind="test_trusted_worker")
+    result = await ManagerAgent(db_session).cancel_run(incident.id, actor_id="test")
+    invocation = await db_session.scalar(
+        select(DiagnosisInvocation).where(DiagnosisInvocation.invocation_id == admission.invocation_id)
+    )
+    assert result["status"] == "cancelled"
+    assert invocation.status == "cancelled" and invocation.cancel_requested
+
+
+async def test_manifest_scope_and_blob_integrity_fail_closed(
+    db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    incident, revision_id, store, blob_store = await _registered_incident(db_session, tmp_path)
+    revision = await db_session.get(RegisteredRevision, revision_id)
+    with pytest.raises(ValueError, match="scope"):
+        await store.read_registered_manifest(
+            ManifestReadRequest(
+                application_id=incident.application_id,
+                repository_id=revision.repository_id,
+                revision_id=revision.id,
+                repository_revision=revision.repository_revision,
+                snapshot_id="wrong-snapshot",
+            )
+        )
+    manifest_artifact = await db_session.get(Artifact, revision.manifest_artifact_id)
+    blob_path = blob_store.root / manifest_artifact.blob_key
+    blob_path.write_bytes(b"x" * manifest_artifact.size_bytes)
+    with pytest.raises(ValueError, match="SHA-256"):
+        await store.read_registered_manifest(
+            ManifestReadRequest(
+                application_id=incident.application_id,
+                repository_id=revision.repository_id,
+                revision_id=revision.id,
+                repository_revision=revision.repository_revision,
+                snapshot_id=revision.snapshot_id,
+            )
+        )
+
+
+async def test_missing_registered_source_blob_fails_reader_closed(
+    db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    incident, _, store, blob_store = await _registered_incident(db_session, tmp_path)
+    supervisor = DiagnosisSupervisor(db_session, blob_store)
+    admission = await supervisor.admit_invocation(incident_id=incident.id, worker_kind="test_trusted_worker")
+    entry = await db_session.scalar(
+        select(SourceManifestEntry).where(SourceManifestEntry.snapshot_id == admission.snapshot_id)
+    )
+    artifact = await db_session.get(Artifact, entry.artifact_id)
+    (blob_store.root / artifact.blob_key).unlink()
+    with pytest.raises(ValueError, match="missing"):
+        await store.build_detached_readers(admission)
+
+
+async def test_authoritative_artifact_metadata_rejects_persisted_hash_conflict(
+    db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    incident, revision_id, store, blob_store = await _registered_incident(db_session, tmp_path)
+    revision = await db_session.get(RegisteredRevision, revision_id)
+    run = await db_session.scalar(select(IncidentRun).where(IncidentRun.id == incident.active_run_id))
+    artifact = await store.register_scoped_incident_artifact(
+        application_id=incident.application_id,
+        incident_id=incident.id,
+        repository_id=revision.repository_id,
+        revision_id=revision.id,
+        snapshot_id=revision.snapshot_id,
+        content_bytes=b"incident trace bytes",
+        run_id=run.id,
+        kind="incident_log",
+    )
+    supervisor = DiagnosisSupervisor(db_session, blob_store)
+    admission = await supervisor.admit_invocation(incident_id=incident.id, worker_kind="test_trusted_worker")
+    request = ArtifactMetadataRequest(
+        application_id=admission.application_id,
+        incident_id=admission.incident_id,
+        run_id=admission.run_id,
+        execution_id=admission.execution_id,
+        repository_id=admission.repository_id,
+        revision_id=admission.revision_id,
+        snapshot_id=admission.snapshot_id,
+        artifact_id=artifact.id,
+        max_bytes=1024,
+    )
+    metadata = await store.get_authoritative_artifact_metadata(request)
+    assert metadata.sha256 == artifact.sha256
+    artifact.sha256 = "0" * 64
+    await db_session.commit()
+    with pytest.raises(ValueError, match="metadata"):
+        await store.get_authoritative_artifact_metadata(request)
+
+
+async def test_admission_rejects_expired_deadline_and_requires_registered_revision(
+    db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    supervisor = DiagnosisSupervisor(db_session, blob_store)
+    with pytest.raises(ConflictError, match="expired"):
+        await supervisor.admit_invocation(
+            incident_id=incident.id,
+            worker_kind="test_trusted_worker",
+            deadline_at=datetime.now(UTC) - timedelta(seconds=1),
+        )
+
+    incident.revision_id = "missing_revision"
+    await db_session.commit()
+    with pytest.raises(ConflictError, match="registration"):
+        await supervisor.admit_invocation(incident_id=incident.id, worker_kind="test_trusted_worker")
