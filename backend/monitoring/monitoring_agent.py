@@ -8,8 +8,10 @@ incident handoff records for the Manager Agent.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
-from typing import TYPE_CHECKING, Any, Iterable, Protocol
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, Protocol
 
 from backend.schemas import (
     AgentType,
@@ -25,14 +27,18 @@ if TYPE_CHECKING:
 _SENSITIVE_KEY_NAMES = frozenset(
     {
         "password",
+        "passwords",
         "passwd",
         "api_key",
+        "api_keys",
         "apikey",
         "secret",
+        "secrets",
         "client_secret",
         "private_key",
         "access_token",
         "token",
+        "tokens",
         "authorization",
         "auth_header",
     }
@@ -128,6 +134,16 @@ class MonitoringAgent:
                 r"(?i)([?&](?:api_key|apikey|token|access_token|secret|password|passwd|auth|key)=)([^&\s]+)",
                 r"\1[REDACTED]",
             ),
+            # JSON-formatted secrets
+            (
+                r'(?i)("?(?:password|passwd|api[_-]?key|secret|client[_-]?secret|private[_-]?key|access[_-]?token|token|authorization)"?\s*:\s*")[^"]*(")',
+                r"\1[REDACTED]\2",
+            ),
+            # Quoted credentials (supports multiword values)
+            (
+                r'(?i)\b(password|passwd|api[_-]?key|secret|client[_-]?secret|private[_-]?key|access[_-]?token|token)(\s*[:=]\s*)(["\']).*?\3',
+                r"\1\2\3[REDACTED]\3",
+            ),
             # Key-value secrets
             (
                 r"(?i)\b(password|passwd|api[_-]?key|secret|client[_-]?secret|private[_-]?key|access[_-]?token|token)"
@@ -154,8 +170,18 @@ class MonitoringAgent:
             sanitized: dict[str, Any] = {}
             for key, item in value.items():
                 key_lower = str(key).strip().lower().replace("-", "_")
-                if key_lower in _SENSITIVE_KEY_NAMES and not isinstance(item, (dict, list, tuple)):
-                    sanitized[key] = "[REDACTED]"
+                if key_lower in _SENSITIVE_KEY_NAMES:
+                    if isinstance(item, list):
+                        sanitized[key] = [
+                            cls.redact_metadata(elem)
+                            if isinstance(elem, (dict, list, tuple))
+                            else "[REDACTED]"
+                            for elem in item
+                        ]
+                    elif not isinstance(item, (dict, tuple)):
+                        sanitized[key] = "[REDACTED]"
+                    else:
+                        sanitized[key] = cls.redact_metadata(item)
                 else:
                     sanitized[key] = cls.redact_metadata(item)
             return sanitized
@@ -168,7 +194,9 @@ class MonitoringAgent:
         return value
 
     @staticmethod
-    def classify_error(log: ApplicationLog) -> tuple[str, IncidentSeverity, IncidentStatus]:
+    def classify_error(
+        log: ApplicationLog,
+    ) -> tuple[str, IncidentSeverity, IncidentStatus]:
         """Classify supported errors using explicit, limited rules."""
 
         content = f"{log.message}\n{log.stack_trace or ''}".lower()
@@ -219,14 +247,22 @@ class MonitoringAgent:
         error_type: str,
         message: str,
         stack_trace: str | None,
+        repository_revision: str | None = None,
     ) -> str:
-        """Create a stable SHA-256 fingerprint without using event ID or timestamp."""
+        """Create a stable, revision-aware SHA-256 fingerprint without event ID or timestamp."""
 
         normalized_message = " ".join(message.lower().split())
         normalized_stack = " ".join((stack_trace or "").lower().split())
 
-        fingerprint_source = "|".join(
-            [app_id, error_type, normalized_message, normalized_stack]
+        fingerprint_source = json.dumps(
+            [
+                app_id,
+                repository_revision or "",
+                error_type,
+                normalized_message,
+                normalized_stack,
+            ],
+            separators=(",", ":"),
         )
 
         digest = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
@@ -240,7 +276,7 @@ class MonitoringAgent:
         """Process one log and return an incident when appropriate."""
 
         log = (
-            raw_log
+            ApplicationLog.model_validate(raw_log.model_dump())
             if isinstance(raw_log, ApplicationLog)
             else ApplicationLog.model_validate(raw_log)
         )
@@ -259,12 +295,11 @@ class MonitoringAgent:
             error_type=error_type,
             message=safe_message,
             stack_trace=safe_stack_trace,
+            repository_revision=log.repository_revision,
         )
 
         if self._dedup_store.is_duplicate(fingerprint):
             return None
-
-        self._dedup_store.mark_seen(fingerprint)
 
         incident = DetectedIncident(
             source_event_id=log.source_event_id,
@@ -283,6 +318,7 @@ class MonitoringAgent:
         if self._tracking_service is not None:
             incident = self._tracking_service.register_incident(incident)
 
+        self._dedup_store.mark_seen(fingerprint)
         return incident
 
     def process_logs(
@@ -308,6 +344,63 @@ class MonitoringAgent:
     ) -> Any:
         """Submit a DetectedIncident to the Manager Agent via the handoff protocol."""
         return manager.submit_incident(incident)
+
+    def process_and_handoff(
+        self,
+        raw_log: ApplicationLog | dict,
+        manager: ManagerHandoffProtocol,
+    ) -> tuple[DetectedIncident | None, Any]:
+        """Process a log and submit to Manager; only mark seen after Manager accepts."""
+        log = (
+            ApplicationLog.model_validate(raw_log.model_dump())
+            if isinstance(raw_log, ApplicationLog)
+            else ApplicationLog.model_validate(raw_log)
+        )
+        if log.level not in {"ERROR", "CRITICAL"}:
+            return None, None
+
+        error_type, severity, status = self.classify_error(log)
+        safe_message = self.redact_sensitive_data(log.message) or ""
+        safe_stack_trace = self.redact_sensitive_data(log.stack_trace)
+        fingerprint = self.create_fingerprint(
+            app_id=log.app_id,
+            error_type=error_type,
+            message=safe_message,
+            stack_trace=safe_stack_trace,
+            repository_revision=log.repository_revision,
+        )
+        if self._dedup_store.is_duplicate(fingerprint):
+            return None, None
+
+        incident = DetectedIncident(
+            source_event_id=log.source_event_id,
+            error_type=error_type,
+            message=safe_message,
+            severity=severity,
+            app_id=log.app_id,
+            repository_revision=log.repository_revision,
+            stack_trace=safe_stack_trace,
+            fingerprint=fingerprint,
+            stage=AgentType.MONITORING,
+            status=status,
+            input_revision=log.repository_revision,
+        )
+        ack = self.handoff_incident(incident, manager)
+        accepted = ack is True or (
+            isinstance(ack, dict)
+            and (
+                ack.get("accepted") is True
+                or ack.get("ack") is True
+                or ack.get("status") in {"accepted", "created", "ok"}
+            )
+        )
+        if not accepted:
+            return incident, ack
+
+        if self._tracking_service is not None:
+            incident = self._tracking_service.register_incident(incident)
+        self._dedup_store.mark_seen(fingerprint)
+        return incident, ack
 
     def reset_deduplication(self) -> None:
         """Clear the deduplication store."""

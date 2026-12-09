@@ -1,6 +1,6 @@
 """Tests for Reporting Agent validation, Jinja2 rendering, and artifact handling."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -53,21 +53,23 @@ def _full_resolved_report(version: int = 1):
         ),
         approval=ApprovalInfo(
             decision="approve",
-            decision_at=datetime.now(timezone.utc),
+            decision_at=datetime.now(UTC),
             candidate_id="cand_1",
             patch_hash="hash_1",
             comment="Looks good <script>alert(1)</script>",
+            diagnosis_approved=True,
         ),
         verification=VerificationInfo(
             status=CheckStatus.PASSED,
             evidence_reference="artifact://verify/6001",
+            applied=True,
         ),
     )
 
 
 def test_outcome_safety_matrix():
     agent = ReportingAgent()
-    ts = datetime.now(timezone.utc)
+    ts = datetime.now(UTC)
 
     # Fully verified -> RESOLVED
     assert _full_resolved_report().final_outcome == ReportOutcome.RESOLVED
@@ -106,7 +108,9 @@ def test_conflicting_run_id_and_candidate_rejected():
     with pytest.raises(ValueError, match="run_id"):
         agent.generate_report(
             incident_id="inc_1",
-            diagnosis=DiagnosisResult(incident_id="inc_1", run_id="run_a", status="available"),
+            diagnosis=DiagnosisResult(
+                incident_id="inc_1", run_id="run_a", status="available"
+            ),
             repair=RepairResult(
                 incident_id="inc_1", run_id="run_b", candidate_id="c1", patch_hash="h1"
             ),
@@ -115,9 +119,14 @@ def test_conflicting_run_id_and_candidate_rejected():
     with pytest.raises(ValueError, match="candidate_id"):
         agent.generate_report(
             incident_id="inc_1",
-            repair=RepairResult(incident_id="inc_1", candidate_id="c1", patch_hash="h1"),
+            repair=RepairResult(
+                incident_id="inc_1", candidate_id="c1", patch_hash="h1"
+            ),
             testing=TestingResult(
-                incident_id="inc_1", candidate_id="c2", patch_hash="h1", status=CheckStatus.PASSED
+                incident_id="inc_1",
+                candidate_id="c2",
+                patch_hash="h1",
+                status=CheckStatus.PASSED,
             ),
         )
 
@@ -151,7 +160,11 @@ def test_artifact_writer_versioning_and_path_traversal_protection(tmp_path: Path
 
     paths_v1 = writer.write_artifacts(r1)
     assert paths_v1 == {"markdown": "inc_6001_v1.md", "html": "inc_6001_v1.html"}
-    assert (tmp_path / "inc_6001_v1.md").read_text(encoding="utf-8").startswith("# SENTINEL AI")
+    assert (
+        (tmp_path / "inc_6001_v1.md")
+        .read_text(encoding="utf-8")
+        .startswith("# SENTINEL AI")
+    )
 
     # Refuses to overwrite existing version
     with pytest.raises(FileExistsError):
@@ -167,10 +180,9 @@ def test_artifact_writer_versioning_and_path_traversal_protection(tmp_path: Path
         writer.write_artifacts(unsafe_report)
 
 
-
 def test_missing_repair_candidate_evidence_requires_manual_review():
     agent = ReportingAgent()
-    ts = datetime.now(timezone.utc)
+    ts = datetime.now(UTC)
 
     report = agent.generate_report(
         incident_id="inc_candidate",
@@ -198,15 +210,12 @@ def test_missing_repair_candidate_evidence_requires_manual_review():
     )
 
     assert report.final_outcome == ReportOutcome.MANUAL_REVIEW
-    assert any(
-        "not fully linked" in item
-        for item in report.limitations
-    )
+    assert any("not fully linked" in item for item in report.limitations)
 
 
 def test_missing_verification_reference_requires_manual_review():
     agent = ReportingAgent()
-    ts = datetime.now(timezone.utc)
+    ts = datetime.now(UTC)
 
     report = agent.generate_report(
         incident_id="inc_no_evidence",

@@ -1,9 +1,8 @@
-
 """Shared enums, timestamps, and API/workflow envelopes for SENTINEL AI."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Generic, Literal, TypeVar
 from uuid import uuid4
@@ -16,7 +15,7 @@ SchemaVersion = Literal["1.0"]
 
 def utc_now() -> datetime:
     """Return the current UTC datetime."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def ensure_utc_datetime(value: datetime | str) -> datetime:
@@ -32,7 +31,7 @@ def ensure_utc_datetime(value: datetime | str) -> datetime:
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError("Timestamp must include timezone information.")
 
-    return dt.astimezone(timezone.utc)
+    return dt.astimezone(UTC)
 
 
 class AgentType(str, Enum):
@@ -62,6 +61,7 @@ class IncidentSeverity(str, Enum):
 class IncidentStatus(str, Enum):
     DETECTED = "detected"
     DIAGNOSING = "diagnosing"
+    AWAITING_DIAGNOSIS_REVIEW = "awaiting_diagnosis_review"
     GENERATING_PATCH = "generating_patch"
     VALIDATING = "validating"
     REVISION_REQUESTED = "revision_requested"

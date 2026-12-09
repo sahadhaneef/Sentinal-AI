@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -24,16 +24,26 @@ class DiagnosisResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     incident_id: str = Field(..., min_length=1)
-    run_id: Optional[str] = Field(default=None)
-    status: str = Field(..., min_length=1, description="Availability status (e.g., available, unavailable).")
-    hypothesis: Optional[str] = Field(default=None, description="Root-cause hypothesis.")
-    affected_files: list[str] = Field(default_factory=list, description="Suspected affected file paths.")
-    uncertainty: Optional[str] = Field(default=None, description="Known uncertainties or confidence notes.")
-    reference: Optional[str] = Field(default=None, description="Artifact URI to full diagnosis details.")
+    run_id: str | None = Field(default=None)
+    status: str = Field(
+        ...,
+        min_length=1,
+        description="Availability status (e.g., available, unavailable).",
+    )
+    hypothesis: str | None = Field(default=None, description="Root-cause hypothesis.")
+    affected_files: list[str] = Field(
+        default_factory=list, description="Suspected affected file paths."
+    )
+    uncertainty: str | None = Field(
+        default=None, description="Known uncertainties or confidence notes."
+    )
+    reference: str | None = Field(
+        default=None, description="Artifact URI to full diagnosis details."
+    )
     schema_version: str = Field(default="1.0")
     stage: AgentType = Field(default=AgentType.DIAGNOSIS)
     created_at: datetime = Field(default_factory=utc_now)
-    error: Optional[ApiErrorDetail] = Field(default=None)
+    error: ApiErrorDetail | None = Field(default=None)
 
     @field_validator("created_at", mode="before")
     @classmethod
@@ -47,16 +57,26 @@ class RepairResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     incident_id: str = Field(..., min_length=1)
-    run_id: Optional[str] = Field(default=None)
-    candidate_id: str = Field(..., min_length=1, description="Unique patch candidate identifier.")
-    patch_hash: str = Field(..., min_length=1, description="Content hash of the proposed patch.")
-    version: int = Field(default=1, ge=1, description="Patch candidate revision number.")
-    changed_files: list[str] = Field(default_factory=list, description="Files modified by the patch.")
-    reference: Optional[str] = Field(default=None, description="Artifact URI to unified diff patch.")
+    run_id: str | None = Field(default=None)
+    candidate_id: str = Field(
+        ..., min_length=1, description="Unique patch candidate identifier."
+    )
+    patch_hash: str = Field(
+        ..., min_length=1, description="Content hash of the proposed patch."
+    )
+    version: int = Field(
+        default=1, ge=1, description="Patch candidate revision number."
+    )
+    changed_files: list[str] = Field(
+        default_factory=list, description="Files modified by the patch."
+    )
+    reference: str | None = Field(
+        default=None, description="Artifact URI to unified diff patch."
+    )
     schema_version: str = Field(default="1.0")
     stage: AgentType = Field(default=AgentType.REPAIR)
     created_at: datetime = Field(default_factory=utc_now)
-    error: Optional[ApiErrorDetail] = Field(default=None)
+    error: ApiErrorDetail | None = Field(default=None)
 
     @field_validator("created_at", mode="before")
     @classmethod
@@ -71,17 +91,19 @@ class TestingResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     incident_id: str = Field(..., min_length=1)
-    run_id: Optional[str] = Field(default=None)
-    candidate_id: Optional[str] = Field(default=None)
-    patch_hash: Optional[str] = Field(default=None)
+    run_id: str | None = Field(default=None)
+    candidate_id: str | None = Field(default=None)
+    patch_hash: str | None = Field(default=None)
     status: CheckStatus = Field(..., description="Overall validation check status.")
     checks_passed: int = Field(default=0, ge=0)
     checks_failed: int = Field(default=0, ge=0)
-    checks_reference: Optional[str] = Field(default=None, description="Artifact URI to test execution logs.")
+    checks_reference: str | None = Field(
+        default=None, description="Artifact URI to test execution logs."
+    )
     schema_version: str = Field(default="1.0")
     stage: AgentType = Field(default=AgentType.TESTING)
     created_at: datetime = Field(default_factory=utc_now)
-    error: Optional[ApiErrorDetail] = Field(default=None)
+    error: ApiErrorDetail | None = Field(default=None)
 
     @field_validator("created_at", mode="before")
     @classmethod
@@ -98,8 +120,9 @@ class ApprovalInfo(BaseModel):
     decision_at: datetime
     candidate_id: str = Field(..., min_length=1)
     patch_hash: str = Field(..., min_length=1)
-    base_revision: Optional[str] = Field(default=None)
-    comment: Optional[str] = Field(default=None)
+    base_revision: str | None = Field(default=None)
+    comment: str | None = Field(default=None)
+    diagnosis_approved: bool | None = Field(default=None)
 
     @field_validator("decision_at", mode="before")
     @classmethod
@@ -113,7 +136,12 @@ class VerificationInfo(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: CheckStatus
-    evidence_reference: Optional[str] = Field(default=None)
+    evidence_reference: str | None = Field(default=None)
+    incident_id: str | None = Field(default=None)
+    run_id: str | None = Field(default=None)
+    candidate_id: str | None = Field(default=None)
+    patch_hash: str | None = Field(default=None)
+    applied: bool | None = Field(default=None)
 
 
 class IncidentReport(BaseModel):
@@ -122,16 +150,16 @@ class IncidentReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     incident_id: str = Field(..., min_length=1)
-    run_id: Optional[str] = Field(default=None)
+    run_id: str | None = Field(default=None)
     report_version: int = Field(default=1, ge=1)
     generated_at: datetime = Field(default_factory=utc_now)
     summary: str = Field(..., min_length=1)
     stage_history: list[dict[str, Any]] = Field(default_factory=list)
-    diagnosis: Optional[DiagnosisResult] = Field(default=None)
-    patch: Optional[RepairResult] = Field(default=None)
-    testing: Optional[TestingResult] = Field(default=None)
-    approval: Optional[ApprovalInfo] = Field(default=None)
-    verification: Optional[VerificationInfo] = Field(default=None)
+    diagnosis: DiagnosisResult | None = Field(default=None)
+    patch: RepairResult | None = Field(default=None)
+    testing: TestingResult | None = Field(default=None)
+    approval: ApprovalInfo | None = Field(default=None)
+    verification: VerificationInfo | None = Field(default=None)
     final_outcome: ReportOutcome
     limitations: list[str] = Field(default_factory=list)
     schema_version: str = Field(default="1.0")

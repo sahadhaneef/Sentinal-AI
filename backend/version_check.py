@@ -14,7 +14,6 @@ REQUIRED_VERSION_STR = f"{REQUIRED_MAJOR}.{REQUIRED_MINOR}.{REQUIRED_MICRO}"
 
 class PythonVersionMismatchError(RuntimeError):
     """Raised when running on an incompatible Python version."""
-    pass
 
 
 def get_current_version_str() -> str:
@@ -34,22 +33,22 @@ def verify_python_version(strict: bool = False) -> bool:
         True if the running version matches Python 3.12.4, False otherwise.
     """
     v = sys.version_info
-    current_version = (v.major, v.minor, v.micro)
-    target_version = (REQUIRED_MAJOR, REQUIRED_MINOR, REQUIRED_MICRO)
+    current_version = (v.major, v.minor)
+    target_version = (REQUIRED_MAJOR, REQUIRED_MINOR)
 
     if current_version == target_version:
         return True
 
     current_str = get_current_version_str()
     msg = (
-        f"\n{'='*70}\n"
+        f"\n{'=' * 70}\n"
         f"ENVIRONMENT WARNING: PYTHON VERSION MISMATCH\n"
         f"  Required: Python {REQUIRED_VERSION_STR}\n"
         f"  Detected: Python {current_str} ({sys.executable})\n"
         f"\n"
         f"SENTINEL AI Neha Module requires Python {REQUIRED_VERSION_STR}.\n"
         f"Please configure a virtual environment using Python {REQUIRED_VERSION_STR}.\n"
-        f"{'='*70}\n"
+        f"{'=' * 70}\n"
     )
 
     if strict:

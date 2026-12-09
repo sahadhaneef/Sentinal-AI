@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 from backend.schemas import (
     AgentType,
     DetectedIncident,
@@ -57,9 +55,9 @@ class IncidentTrackingService:
         new_status: IncidentStatus,
         stage: AgentType,
         responsible_agent: AgentType,
-        run_id: Optional[str] = None,
-        evidence_reference: Optional[str] = None,
-        note: Optional[str] = None,
+        run_id: str | None = None,
+        evidence_reference: str | None = None,
+        note: str | None = None,
     ) -> DetectedIncident:
         """Transition an incident's status and record an immutable lifecycle event."""
         existing = self._repository.get_by_id(incident_id)
@@ -76,13 +74,27 @@ class IncidentTrackingService:
             evidence_reference=evidence_reference,
             note=note,
         )
-        self._lifecycle.record_event(event)
-        return self._repository.update_tracking(
+        if new_status == IncidentStatus.RESOLVED and not evidence_reference:
+            raise ValueError(
+                "Cannot mark incident as resolved without supporting evidence_reference."
+            )
+        updated = self._repository.update_tracking(
             incident_id=incident_id,
             status=new_status,
             run_id=run_id,
             stage=stage,
         )
+        try:
+            self._lifecycle.record_event(event)
+        except Exception:
+            self._repository.update_tracking(
+                incident_id=incident_id,
+                status=existing.status,
+                run_id=existing.run_id,
+                stage=existing.stage,
+            )
+            raise
+        return updated
 
     def get_incident(self, incident_id: str) -> DetectedIncident | None:
         """Retrieve an incident by ID."""

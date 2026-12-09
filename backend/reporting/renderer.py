@@ -1,4 +1,3 @@
-
 """Jinja2 report renderers and safe local artifact writer for Reporting Agent."""
 
 from __future__ import annotations
@@ -16,7 +15,6 @@ from jinja2 import (
 
 from backend.monitoring.monitoring_agent import MonitoringAgent
 from backend.schemas import IncidentReport
-
 
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 _SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -47,12 +45,16 @@ def _redact_value(value: Any) -> Any:
         return tuple(_redact_value(item) for item in value)
 
     if isinstance(value, dict):
-        return {
-            key: _redact_value(item)
-            for key, item in value.items()
-        }
+        return {key: _redact_value(item) for key, item in value.items()}
 
     return value
+
+
+def _escape_markdown_html(text: str | None) -> str | None:
+    """Escape raw HTML angle brackets in untrusted text for safe Markdown rendering."""
+    if text is None:
+        return None
+    return text.replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _sanitize_report_for_rendering(
@@ -67,45 +69,27 @@ def _sanitize_report_for_rendering(
     sanitized.stage_history = _redact_value(sanitized.stage_history)
 
     if sanitized.diagnosis is not None:
-        sanitized.diagnosis.hypothesis = _redact_value(
-            sanitized.diagnosis.hypothesis
-        )
-        sanitized.diagnosis.uncertainty = _redact_value(
-            sanitized.diagnosis.uncertainty
-        )
+        sanitized.diagnosis.hypothesis = _redact_value(sanitized.diagnosis.hypothesis)
+        sanitized.diagnosis.uncertainty = _redact_value(sanitized.diagnosis.uncertainty)
         sanitized.diagnosis.affected_files = _redact_value(
             sanitized.diagnosis.affected_files
         )
-        sanitized.diagnosis.reference = _redact_value(
-            sanitized.diagnosis.reference
-        )
-        sanitized.diagnosis.error = _redact_value(
-            sanitized.diagnosis.error
-        )
+        sanitized.diagnosis.reference = _redact_value(sanitized.diagnosis.reference)
+        sanitized.diagnosis.error = _redact_value(sanitized.diagnosis.error)
 
     if sanitized.patch is not None:
-        sanitized.patch.changed_files = _redact_value(
-            sanitized.patch.changed_files
-        )
-        sanitized.patch.reference = _redact_value(
-            sanitized.patch.reference
-        )
-        sanitized.patch.error = _redact_value(
-            sanitized.patch.error
-        )
+        sanitized.patch.changed_files = _redact_value(sanitized.patch.changed_files)
+        sanitized.patch.reference = _redact_value(sanitized.patch.reference)
+        sanitized.patch.error = _redact_value(sanitized.patch.error)
 
     if sanitized.testing is not None:
         sanitized.testing.checks_reference = _redact_value(
             sanitized.testing.checks_reference
         )
-        sanitized.testing.error = _redact_value(
-            sanitized.testing.error
-        )
+        sanitized.testing.error = _redact_value(sanitized.testing.error)
 
     if sanitized.approval is not None:
-        sanitized.approval.comment = _redact_value(
-            sanitized.approval.comment
-        )
+        sanitized.approval.comment = _redact_value(sanitized.approval.comment)
 
     if sanitized.verification is not None:
         sanitized.verification.evidence_reference = _redact_value(
@@ -135,10 +119,32 @@ class MarkdownReportRenderer:
         """Render a validated IncidentReport to Markdown."""
 
         try:
-            template = self._env.get_template(
-                "incident_report.md.j2"
-            )
+            template = self._env.get_template("incident_report.md.j2")
             safe_report = _sanitize_report_for_rendering(report)
+            safe_report.summary = _escape_markdown_html(safe_report.summary) or ""
+            safe_report.limitations = [
+                _escape_markdown_html(item) or "" for item in safe_report.limitations
+            ]
+            if safe_report.diagnosis is not None:
+                safe_report.diagnosis.hypothesis = _escape_markdown_html(
+                    safe_report.diagnosis.hypothesis
+                )
+                safe_report.diagnosis.uncertainty = _escape_markdown_html(
+                    safe_report.diagnosis.uncertainty
+                )
+                safe_report.diagnosis.affected_files = [
+                    _escape_markdown_html(f) or ""
+                    for f in safe_report.diagnosis.affected_files
+                ]
+            if safe_report.patch is not None:
+                safe_report.patch.changed_files = [
+                    _escape_markdown_html(f) or ""
+                    for f in safe_report.patch.changed_files
+                ]
+            if safe_report.approval is not None:
+                safe_report.approval.comment = _escape_markdown_html(
+                    safe_report.approval.comment
+                )
 
             return template.render(report=safe_report)
 
@@ -171,17 +177,13 @@ class HtmlReportRenderer:
         """Render a validated IncidentReport to HTML."""
 
         try:
-            template = self._env.get_template(
-                "incident_report.html.j2"
-            )
+            template = self._env.get_template("incident_report.html.j2")
             safe_report = _sanitize_report_for_rendering(report)
 
             return template.render(report=safe_report)
 
         except TemplateError as exc:
-            raise ReportRenderingError(
-                f"Failed to render HTML report: {exc}"
-            ) from exc
+            raise ReportRenderingError(f"Failed to render HTML report: {exc}") from exc
 
 
 class ReportArtifactWriter:
@@ -209,19 +211,11 @@ class ReportArtifactWriter:
                 f"Unsafe incident_id '{incident_id}' for artifact filename."
             )
 
-        if (
-            isinstance(version, bool)
-            or not isinstance(version, int)
-            or version < 1
-        ):
-            raise ValueError(
-                "Report version must be a positive integer."
-            )
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            raise ValueError("Report version must be a positive integer.")
 
         if ext not in {"md", "html"}:
-            raise ValueError(
-                "Unsupported report artifact extension."
-            )
+            raise ValueError("Unsupported report artifact extension.")
 
         filename = f"{incident_id}_v{version}.{ext}"
         target = (self.output_dir / filename).resolve()

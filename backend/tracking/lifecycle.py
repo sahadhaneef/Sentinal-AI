@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -21,14 +20,14 @@ class LifecycleEvent(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     incident_id: str = Field(..., min_length=1)
-    previous_status: Optional[IncidentStatus] = Field(default=None)
+    previous_status: IncidentStatus | None = Field(default=None)
     new_status: IncidentStatus
     stage: AgentType
     timestamp: datetime = Field(default_factory=utc_now)
     responsible_agent: AgentType
-    run_id: Optional[str] = Field(default=None)
-    evidence_reference: Optional[str] = Field(default=None)
-    note: Optional[str] = Field(default=None)
+    run_id: str | None = Field(default=None)
+    evidence_reference: str | None = Field(default=None)
+    note: str | None = Field(default=None)
 
     @field_validator("timestamp", mode="before")
     @classmethod
@@ -50,10 +49,20 @@ class LifecycleTracker:
             )
 
         history = self._events.setdefault(event.incident_id, [])
-        if history and event.timestamp < history[-1].timestamp:
-            raise ValueError(
-                "Lifecycle event timestamp cannot precede the previous recorded event."
-            )
+        if history:
+            last = history[-1]
+            if event.timestamp < last.timestamp:
+                raise ValueError(
+                    "Lifecycle event timestamp cannot precede the previous recorded event."
+                )
+            if (
+                last.new_status == event.new_status
+                and last.stage == event.stage
+                and last.evidence_reference == event.evidence_reference
+            ):
+                raise ValueError(
+                    "Duplicate consecutive lifecycle event with identical status, stage, and evidence."
+                )
         history.append(event)
         return event
 

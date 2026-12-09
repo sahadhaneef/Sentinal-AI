@@ -1,4 +1,3 @@
-
 """Reporting Agent for SENTINEL AI.
 
 Collects workflow results and generates a versioned incident report.
@@ -6,7 +5,7 @@ Collects workflow results and generates a versioned incident report.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from backend.schemas import (
@@ -14,8 +13,8 @@ from backend.schemas import (
     CheckStatus,
     DiagnosisResult,
     IncidentReport,
-    ReportOutcome,
     RepairResult,
+    ReportOutcome,
     TestingResult,
     VerificationInfo,
 )
@@ -46,14 +45,11 @@ class ReportingAgent:
         run_ids = {
             result.run_id
             for result in results
-            if result is not None
-            and getattr(result, "run_id", None) is not None
+            if result is not None and getattr(result, "run_id", None) is not None
         }
 
         if len(run_ids) > 1:
-            raise ValueError(
-                "All workflow results must belong to the same run_id."
-            )
+            raise ValueError("All workflow results must belong to the same run_id.")
 
         return next(iter(run_ids), None)
 
@@ -72,9 +68,7 @@ class ReportingAgent:
         }
 
         if len(candidate_ids) > 1:
-            raise ValueError(
-                "Conflicting candidate_id values across workflow results."
-            )
+            raise ValueError("Conflicting candidate_id values across workflow results.")
 
         patch_hashes = {
             item.patch_hash
@@ -83,12 +77,50 @@ class ReportingAgent:
         }
 
         if len(patch_hashes) > 1:
+            raise ValueError("Conflicting patch_hash values across workflow results.")
+
+    @staticmethod
+    def _validate_verification_consistency(
+        incident_id: str,
+        run_id: str | None,
+        repair: RepairResult | None,
+        verification: VerificationInfo | None,
+    ) -> None:
+        """Ensure verification identity fields match the incident, run, and repair candidate."""
+        if verification is None:
+            return
+        if (
+            verification.incident_id is not None
+            and verification.incident_id != incident_id
+        ):
             raise ValueError(
-                "Conflicting patch_hash values across workflow results."
+                "Verification incident_id does not match report incident_id."
             )
+        if (
+            verification.run_id is not None
+            and run_id is not None
+            and verification.run_id != run_id
+        ):
+            raise ValueError("Verification run_id does not match workflow run_id.")
+        if repair is not None:
+            if (
+                verification.candidate_id is not None
+                and verification.candidate_id != repair.candidate_id
+            ):
+                raise ValueError(
+                    "Verification candidate_id does not match repair candidate_id."
+                )
+            if (
+                verification.patch_hash is not None
+                and verification.patch_hash != repair.patch_hash
+            ):
+                raise ValueError(
+                    "Verification patch_hash does not match repair patch_hash."
+                )
 
     @staticmethod
     def _determine_outcome(
+        diagnosis: DiagnosisResult | None,
         repair: RepairResult | None,
         testing: TestingResult | None,
         approval: ApprovalInfo | None,
@@ -101,25 +133,19 @@ class ReportingAgent:
             return ReportOutcome.REJECTED
 
         # Failed verification means resolution cannot be confirmed.
-        if (
-            verification is not None
-            and verification.status in {
-                CheckStatus.FAILED,
-                CheckStatus.ERROR,
-                CheckStatus.TIMEOUT,
-            }
-        ):
+        if verification is not None and verification.status in {
+            CheckStatus.FAILED,
+            CheckStatus.ERROR,
+            CheckStatus.TIMEOUT,
+        }:
             return ReportOutcome.VERIFICATION_FAILED
 
         # Failed testing means the repair is unresolved.
-        if (
-            testing is not None
-            and testing.status in {
-                CheckStatus.FAILED,
-                CheckStatus.ERROR,
-                CheckStatus.TIMEOUT,
-            }
-        ):
+        if testing is not None and testing.status in {
+            CheckStatus.FAILED,
+            CheckStatus.ERROR,
+            CheckStatus.TIMEOUT,
+        }:
             return ReportOutcome.UNRESOLVED
 
         # All workflow stages must be available.
@@ -133,8 +159,10 @@ class ReportingAgent:
 
         # A valid repair must have both a candidate ID and patch hash.
         repair_has_identity = bool(
-            repair.candidate_id and repair.candidate_id.strip()
-            and repair.patch_hash and repair.patch_hash.strip()
+            repair.candidate_id
+            and repair.candidate_id.strip()
+            and repair.patch_hash
+            and repair.patch_hash.strip()
         )
 
         # Testing must refer to exactly the same repair candidate and patch.
@@ -145,17 +173,19 @@ class ReportingAgent:
             and testing.patch_hash == repair.patch_hash
         )
 
-        # Human approval must refer to exactly the same repair candidate.
+        # Human approval must refer to exactly the same repair candidate and include diagnosis approval.
         approval_matches_repair = (
             repair_has_identity
             and approval.decision == "approve"
+            and approval.diagnosis_approved is True
             and approval.candidate_id == repair.candidate_id
             and approval.patch_hash == repair.patch_hash
         )
 
-        # Verification must pass and provide traceable evidence.
+        # Verification must pass, confirm application, and provide traceable evidence.
         verification_is_confirmed = (
             verification.status == CheckStatus.PASSED
+            and verification.applied is True
             and bool(
                 verification.evidence_reference
                 and verification.evidence_reference.strip()
@@ -163,7 +193,9 @@ class ReportingAgent:
         )
 
         if (
-            testing_matches_repair
+            diagnosis is not None
+            and diagnosis.status == "available"
+            and testing_matches_repair
             and approval_matches_repair
             and verification_is_confirmed
         ):
@@ -179,19 +211,14 @@ class ReportingAgent:
         """Create a human-readable summary."""
 
         summaries = {
-            ReportOutcome.RESOLVED:
-                "The incident passed testing, received approval, "
-                "and passed verification.",
-            ReportOutcome.REJECTED:
-                "The proposed repair was rejected during human approval.",
-            ReportOutcome.UNRESOLVED:
-                "The incident could not be resolved because testing "
-                "did not pass successfully.",
-            ReportOutcome.VERIFICATION_FAILED:
-                "The repair did not pass the verification stage.",
-            ReportOutcome.MANUAL_REVIEW:
-                "The available workflow evidence is incomplete. "
-                "Manual review is required.",
+            ReportOutcome.RESOLVED: "The incident passed testing, received approval, "
+            "and passed verification.",
+            ReportOutcome.REJECTED: "The proposed repair was rejected during human approval.",
+            ReportOutcome.UNRESOLVED: "The incident could not be resolved because testing "
+            "did not pass successfully.",
+            ReportOutcome.VERIFICATION_FAILED: "The repair did not pass the verification stage.",
+            ReportOutcome.MANUAL_REVIEW: "The available workflow evidence is incomplete. "
+            "Manual review is required.",
         }
 
         return f"Incident {incident_id}: {summaries[outcome]}"
@@ -214,9 +241,7 @@ class ReportingAgent:
             or not isinstance(report_version, int)
             or report_version < 1
         ):
-            raise ValueError(
-                "Report version must be a positive integer."
-            )
+            raise ValueError("Report version must be a positive integer.")
 
         results = [
             diagnosis,
@@ -233,8 +258,15 @@ class ReportingAgent:
             testing=testing,
             approval=approval,
         )
+        self._validate_verification_consistency(
+            incident_id=incident_id,
+            run_id=run_id,
+            repair=repair,
+            verification=verification,
+        )
 
         outcome = self._determine_outcome(
+            diagnosis=diagnosis,
             repair=repair,
             testing=testing,
             approval=approval,
@@ -244,29 +276,19 @@ class ReportingAgent:
         limitations: list[str] = []
 
         if diagnosis is None:
-            limitations.append(
-                "Diagnosis results are unavailable."
-            )
+            limitations.append("Diagnosis results are unavailable.")
 
         if repair is None:
-            limitations.append(
-                "Repair results are unavailable."
-            )
+            limitations.append("Repair results are unavailable.")
 
         if testing is None:
-            limitations.append(
-                "Testing results are unavailable."
-            )
+            limitations.append("Testing results are unavailable.")
 
         if approval is None:
-            limitations.append(
-                "Human approval information is unavailable."
-            )
+            limitations.append("Human approval information is unavailable.")
 
         if verification is None:
-            limitations.append(
-                "Verification evidence is unavailable."
-            )
+            limitations.append("Verification evidence is unavailable.")
 
         # Explain incomplete or mismatched repair/testing evidence.
         if repair is not None and testing is not None:
@@ -283,12 +305,9 @@ class ReportingAgent:
 
         # Explain missing verification evidence references.
         if verification is not None and not (
-            verification.evidence_reference
-            and verification.evidence_reference.strip()
+            verification.evidence_reference and verification.evidence_reference.strip()
         ):
-            limitations.append(
-                "Verification evidence reference is unavailable."
-            )
+            limitations.append("Verification evidence reference is unavailable.")
 
         if outcome == ReportOutcome.MANUAL_REVIEW:
             limitations.append(
@@ -309,7 +328,7 @@ class ReportingAgent:
             incident_id=incident_id,
             run_id=run_id,
             report_version=report_version,
-            generated_at=datetime.now(timezone.utc),
+            generated_at=datetime.now(UTC),
             summary=self._create_summary(incident_id, outcome),
             stage_history=stage_history or [],
             diagnosis=diagnosis,
