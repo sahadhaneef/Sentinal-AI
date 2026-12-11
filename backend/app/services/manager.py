@@ -684,7 +684,11 @@ class ManagerAgent:
         """Distinguish legacy candidates and verify Repair's durable identity."""
         from sqlalchemy import select
 
-        artifact = await self.session.get(Artifact, candidate.diff_artifact_id) if candidate.diff_artifact_id else None
+        artifact = (
+            await self.session.get(Artifact, candidate.diff_artifact_id, populate_existing=True)
+            if candidate.diff_artifact_id
+            else None
+        )
         diff_bytes = candidate.diff_content.encode("utf-8")
         exact_hash = digest(diff_bytes)
         error = ConflictError("Repair candidate provenance is missing or inconsistent.")
@@ -1101,6 +1105,62 @@ class ManagerAgent:
         await self.session.commit()
         return {"stage": "generating_patch", "status": "validating", "candidate_id": candidate.id}
 
+    @staticmethod
+    def _testing_candidate_identity(candidate: PatchCandidate) -> tuple[Any, ...]:
+        return (
+            candidate.id,
+            candidate.incident_id,
+            candidate.run_id,
+            candidate.version,
+            candidate.status,
+            candidate.base_revision,
+            candidate.patch_hash,
+            candidate.diff_artifact_id,
+            candidate.changed_files_json,
+            candidate.diff_content,
+        )
+
+    async def _latest_run_candidate(self, incident_id: str, run_id: str) -> PatchCandidate | None:
+        from sqlalchemy import select
+
+        candidates = (
+            await self.session.scalars(
+                select(PatchCandidate)
+                .where(PatchCandidate.incident_id == incident_id, PatchCandidate.run_id == run_id)
+                .order_by(PatchCandidate.version.desc())
+                .limit(2)
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        if len(candidates) == 2 and candidates[0].version == candidates[1].version:
+            raise ConflictError("Current patch candidate version is ambiguous.")
+        return candidates[0] if candidates else None
+
+    async def _claim_candidate_stage(self, incident: Incident, run: IncidentRun, state: str) -> None:
+        """Serialize the acceptance read and write on the shared SQLite database."""
+        from sqlalchemy import select, update
+
+        active_run = (
+            select(IncidentRun.id)
+            .where(
+                IncidentRun.id == run.id,
+                IncidentRun.incident_id == incident.id,
+                IncidentRun.state == state,
+                IncidentRun.finished_at.is_(None),
+            )
+            .exists()
+        )
+        claim = await self.session.execute(
+            update(Incident)
+            .where(Incident.id == incident.id, Incident.active_run_id == run.id, Incident.status == state, active_run)
+            .values(status=state)
+            .execution_options(synchronize_session=False)
+        )
+        if claim.rowcount != 1:
+            raise ConflictError("Patch workflow state changed concurrently.")
+        await self.session.refresh(incident)
+        await self.session.refresh(run)
+
     async def run_testing_stage(self, incident_id: str) -> dict[str, Any]:
         """Stage 3: Run the Testing Agent with strict schema, check, and exit-code validation."""
         import asyncio
@@ -1111,23 +1171,14 @@ class ManagerAgent:
         if run.state != "validating":
             await self._transition(incident, run, "validating")
 
-        # Get latest candidate
-        candidates = (
-            await self.session.scalars(
-                select(PatchCandidate)
-                .where(PatchCandidate.incident_id == incident_id, PatchCandidate.run_id == run.id)
-                .order_by(PatchCandidate.version.desc())
-            )
-        ).all()
-
-        if not candidates:
+        candidate = await self._latest_run_candidate(incident_id, run.id)
+        if candidate is None:
             await self._transition(
                 incident, run, "manual_review", payload={"reason": "No patch candidate available for testing."}
             )
             await self.session.commit()
             return {"stage": "validating", "status": "manual_review", "error": "No candidate."}
 
-        candidate = candidates[0]
         agent = self.registry.get(AgentType.TESTING)
         try:
             exact_repair = await self._check_repair_candidate_provenance(candidate, incident, run)
@@ -1152,6 +1203,17 @@ class ManagerAgent:
                 "changed_files": json.loads(candidate.changed_files_json),
             },
         )
+        submitted = self._testing_candidate_identity(candidate)
+        submitted_scope = (
+            incident.application_id,
+            incident.repository_id,
+            incident.revision_id,
+            incident.snapshot_id,
+            incident.repository_revision,
+            run.attempt,
+        )
+        await self.session.commit()
+
         timed_out = False
         try:
             output: AgentOutput = await asyncio.wait_for(
@@ -1173,6 +1235,28 @@ class ManagerAgent:
             )
 
         duration_ms = int((datetime.now(UTC) - start).total_seconds() * 1000)
+
+        try:
+            await self._claim_candidate_stage(incident, run, "validating")
+            candidate = await self._latest_run_candidate(incident_id, run.id)
+            if (
+                candidate is None
+                or self._testing_candidate_identity(candidate) != submitted
+                or (
+                    incident.application_id,
+                    incident.repository_id,
+                    incident.revision_id,
+                    incident.snapshot_id,
+                    incident.repository_revision,
+                    run.attempt,
+                )
+                != submitted_scope
+                or await self._check_repair_candidate_provenance(candidate, incident, run) != exact_repair
+            ):
+                raise ConflictError("Testing result no longer matches the current patch candidate.")
+        except ConflictError:
+            await self.session.rollback()
+            raise
 
         data = output.data if isinstance(output.data, dict) else {}
         validation_errors: list[str] = []
@@ -1452,19 +1536,12 @@ class ManagerAgent:
             raise CandidateStaleError()
 
         if decision == "approve":
-            # Verify tests passed – never approve failed or empty tests
-            latest_validation = await self.session.scalar(
-                select(ValidationResult)
-                .where(ValidationResult.candidate_id == candidate_id)
-                .order_by(ValidationResult.created_at.desc())
-            )
-            if not latest_validation or latest_validation.status != "passed":
-                raise TestsNotPassedError()
-
-            # Verify all individual checks passed with exit_code == 0
-            checks = json.loads(latest_validation.checks_json)
-            if not checks or not all(c.get("status") == "passed" and c.get("exit_code") == 0 for c in checks):
-                raise TestsNotPassedError()
+            try:
+                await self._claim_candidate_stage(incident, run, "awaiting_approval")
+                candidate = await self._verify_approval_evidence(incident, run, candidate_id, patch_hash, base_revision)
+            except (ConflictError, CandidateStaleError, TestsNotPassedError):
+                await self.session.rollback()
+                raise
 
         # Atomic optimistic concurrency guard to prevent concurrent approval races
         from sqlalchemy import update
@@ -1535,6 +1612,64 @@ class ManagerAgent:
             "comment": comment,
             "decided_at": decision_record.decided_at.isoformat(),
         }
+
+    async def _verify_approval_evidence(
+        self, incident: Incident, run: IncidentRun, candidate_id: str, patch_hash: str, base_revision: str
+    ) -> PatchCandidate:
+        from sqlalchemy import select
+
+        from ..core.errors import CandidateStaleError, TestsNotPassedError
+        from ..db.models import Application
+
+        candidate = await self._latest_run_candidate(incident.id, run.id)
+        app = await self.session.get(Application, incident.application_id, populate_existing=True)
+        if (
+            candidate is None
+            or candidate.id != candidate_id
+            or candidate.status != "validated"
+            or candidate.patch_hash != patch_hash
+            or candidate.base_revision != base_revision
+            or incident.repository_revision != base_revision
+            or app is None
+            or app.repository_revision != base_revision
+        ):
+            raise CandidateStaleError()
+        await self._check_repair_candidate_provenance(candidate, incident, run)
+        results = (
+            await self.session.scalars(
+                select(ValidationResult)
+                .where(ValidationResult.candidate_id == candidate.id)
+                .order_by(ValidationResult.created_at.desc())
+                .limit(2)
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        if not results or (len(results) == 2 and results[0].created_at == results[1].created_at):
+            raise TestsNotPassedError()
+        validation = results[0]
+        if (
+            validation.created_at < candidate.created_at
+            or validation.status != "passed"
+            or validation.patch_hash != candidate.patch_hash
+        ):
+            raise TestsNotPassedError()
+        try:
+            checks = json.loads(validation.checks_json)
+        except (TypeError, ValueError) as exc:
+            raise TestsNotPassedError() from exc
+        if (
+            not isinstance(checks, list)
+            or not checks
+            or not all(
+                isinstance(check, dict)
+                and check.get("status") == "passed"
+                and type(check.get("exit_code")) is int
+                and check["exit_code"] == 0
+                for check in checks
+            )
+        ):
+            raise TestsNotPassedError()
+        return candidate
 
     async def apply_approved_patch(
         self,

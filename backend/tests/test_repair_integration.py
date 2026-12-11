@@ -1,21 +1,28 @@
 """Offline integration through the common API, Manager, and revision store."""
 
+import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.agents.registry import AgentInput, AgentOutput, AgentProtocol, AgentRegistry, AgentType
 from app.agents.repair.integrity import digest
 from app.agents.repair.manager_adapter import RegisteredRepairAgent, configure_repair_from_settings
 from app.agents.repair.mock_provider import MockProvider
 from app.core.config import get_settings
-from app.core.errors import ConflictError, DiagnosisApprovalRequiredError
+from app.core.errors import CandidateStaleError, ConflictError, DiagnosisApprovalRequiredError
+from app.core.errors import TestsNotPassedError as ValidationEvidenceError
 from app.db.models import (
+    Application,
+    ApprovalDecision,
     Artifact,
+    Base,
     Diagnosis,
+    Incident,
     IncidentEvent,
     IncidentRun,
     PatchCandidate,
@@ -71,6 +78,17 @@ class RunnerDouble(AgentProtocol):
                 ],
             },
         )
+
+
+@pytest.fixture
+async def db_engine(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'repair.db').as_posix()}")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        yield engine
+    finally:
+        await engine.dispose()
 
 
 @pytest.fixture
@@ -340,6 +358,284 @@ async def test_result_rejected_after_run_cancellation(repair_case, db_session):
     with pytest.raises(ConflictError, match="stale"):
         await manager.run_repair_stage(incident.id)
     assert await db_session.scalar(select(PatchCandidate)) is None
+
+
+class PassingRunner(RunnerDouble):
+    async def execute(self, inp):
+        output = await super().execute(inp)
+        output.data["status"] = "passed"
+        output.data["checks"][0].update(status="passed", exit_code=0)
+        return output
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "hash",
+        "diff",
+        "revision",
+        "version",
+        "files",
+        "artifact",
+        "artifact_link",
+        "audit",
+        "newer",
+        "cancelled",
+        "new_run",
+    ],
+)
+async def test_testing_rejects_persisted_changes_during_dispatch(repair_case, db_session, db_engine, change):
+    manager, registry, incident, _, _ = repair_case
+    incident_id, run_id = incident.id, incident.active_run_id
+    candidate_id = (await manager.run_repair_stage(incident_id))["candidate_id"]
+    factory = async_sessionmaker(db_engine, expire_on_commit=False, autoflush=False)
+
+    class MutatingRunner(PassingRunner):
+        async def execute(self, inp):
+            assert not db_session.in_transaction()
+            async with factory() as writer:
+                candidate = await writer.get(PatchCandidate, candidate_id)
+                current = await writer.get(Incident, incident_id)
+                run = await writer.get(IncidentRun, run_id)
+                edits = {
+                    "hash": ("patch_hash", "sha256:" + "0" * 64),
+                    "diff": ("diff_content", "tampered"),
+                    "revision": ("base_revision", "different"),
+                    "version": ("version", candidate.version + 1),
+                    "files": ("changed_files_json", '["different.py"]'),
+                    "artifact_link": ("diff_artifact_id", None),
+                }
+                if change in edits:
+                    setattr(candidate, *edits[change])
+                elif change == "artifact":
+                    artifact = await writer.get(Artifact, candidate.diff_artifact_id)
+                    artifact.is_immutable = False
+                elif change == "audit":
+                    event = await writer.scalar(select(IncidentEvent).where(IncidentEvent.event_type == "validating"))
+                    event.payload_json = "{}"
+                elif change == "newer":
+                    writer.add(
+                        PatchCandidate(
+                            incident_id=incident_id,
+                            run_id=run_id,
+                            version=candidate.version + 1,
+                            base_revision=REVISION,
+                            patch_hash=candidate.patch_hash,
+                        )
+                    )
+                else:
+                    run.finished_at = datetime.now(UTC)
+                    run.state = current.status = current.current_stage = "cancelled"
+                    if change == "new_run":
+                        await writer.flush()
+                        new_run = IncidentRun(incident_id=incident_id, state="detected")
+                        writer.add(new_run)
+                        await writer.flush()
+                        current.active_run_id = new_run.id
+                        current.status = current.current_stage = "detected"
+                await writer.commit()
+            return await super().execute(inp)
+
+    registry.register(MutatingRunner())
+    with pytest.raises(ConflictError):
+        await manager.run_testing_stage(incident_id)
+
+    async with factory() as reader:
+        assert await reader.scalar(select(ValidationResult)) is None
+        current = await reader.get(Incident, incident_id)
+        assert current.status == {"cancelled": "cancelled", "new_run": "detected"}.get(change, "validating")
+        if change == "new_run":
+            assert current.active_run_id != run_id
+
+
+async def test_competing_testing_completions_accept_only_one(repair_case, db_engine):
+    manager, registry, incident, _, _ = repair_case
+    incident_id = incident.id
+    candidate_id = (await manager.run_repair_stage(incident_id))["candidate_id"]
+    factory = async_sessionmaker(db_engine, expire_on_commit=False, autoflush=False)
+    both_dispatched = asyncio.Event()
+    dispatched = 0
+
+    class RacingRunner(PassingRunner):
+        async def execute(self, inp):
+            nonlocal dispatched
+            dispatched += 1
+            if dispatched == 2:
+                both_dispatched.set()
+            await asyncio.wait_for(both_dispatched.wait(), timeout=5)
+            return await super().execute(inp)
+
+    async def test_candidate():
+        async with factory() as session:
+            return await ManagerAgent(session).run_testing_stage(incident_id)
+
+    registry.register(RacingRunner())
+    outcomes = await asyncio.gather(test_candidate(), test_candidate(), return_exceptions=True)
+    assert sum(isinstance(result, ConflictError) for result in outcomes) == 1
+    assert sum(isinstance(result, dict) and result["status"] == "passed" for result in outcomes) == 1
+    async with factory() as reader:
+        results = (await reader.scalars(select(ValidationResult))).all()
+        assert len(results) == 1
+        assert results[0].candidate_id == candidate_id
+        current = await reader.get(Incident, incident_id)
+        assert current.status == "awaiting_approval"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "missing",
+        "different_candidate",
+        "latest_bad_hash",
+        "latest_failed",
+        "stale_time",
+        "malformed_checks",
+        "ambiguous",
+        "old_run",
+        "superseded",
+        "unvalidated",
+    ],
+)
+async def test_approval_requires_latest_matching_passing_evidence(repair_case, db_session, db_engine, case):
+    manager, registry, incident, _, _ = repair_case
+    incident_id, run_id = incident.id, incident.active_run_id
+    registry.register(PassingRunner())
+    candidate_id = (await manager.run_repair_stage(incident_id))["candidate_id"]
+    assert (await manager.run_testing_stage(incident_id))["status"] == "passed"
+
+    candidate = await db_session.get(PatchCandidate, candidate_id)
+    validation_id = (await db_session.scalar(select(ValidationResult))).id
+    patch_hash = candidate.patch_hash
+    factory = async_sessionmaker(db_engine, expire_on_commit=False, autoflush=False)
+    await db_session.commit()
+
+    async with factory() as writer:
+        app = await writer.get(Application, "app_demo")
+        app.repository_revision = REVISION
+        candidate = await writer.get(PatchCandidate, candidate_id)
+        validation = await writer.get(ValidationResult, validation_id)
+        if case == "missing":
+            await writer.delete(validation)
+        elif case in {"different_candidate", "superseded"}:
+            other = PatchCandidate(
+                incident_id=incident_id,
+                run_id=run_id,
+                version=candidate.version + (1 if case == "superseded" else -1),
+                base_revision=REVISION,
+                patch_hash=patch_hash,
+            )
+            writer.add(other)
+            if case == "different_candidate":
+                await writer.flush()
+                validation.candidate_id = other.id
+        elif case in {"latest_bad_hash", "latest_failed", "ambiguous"}:
+            writer.add(
+                ValidationResult(
+                    candidate_id=candidate_id,
+                    patch_hash="sha256:" + "0" * 64 if case != "latest_failed" else patch_hash,
+                    status="failed" if case == "latest_failed" else "passed",
+                    checks_json=validation.checks_json,
+                    created_at=validation.created_at + timedelta(seconds=0 if case == "ambiguous" else 1),
+                )
+            )
+        elif case == "stale_time":
+            validation.created_at = candidate.created_at - timedelta(seconds=1)
+        elif case == "malformed_checks":
+            validation.checks_json = '{"status":"passed","exit_code":0}'
+        elif case == "old_run":
+            candidate.run_id = "previous-run"
+        elif case == "unvalidated":
+            candidate.status = "proposed"
+        await writer.commit()
+
+    async def approve():
+        return await manager.approve_candidate(
+            incident_id, candidate_id, patch_hash, REVISION, "approve", "reviewer", None
+        )
+
+    if case == "valid":
+        assert (await approve())["decision"] == "approve"
+    else:
+        error = CandidateStaleError if case in {"old_run", "superseded", "unvalidated"} else ValidationEvidenceError
+        with pytest.raises(error):
+            await approve()
+
+    async with factory() as reader:
+        record = await reader.scalar(select(ApprovalDecision))
+        current = await reader.get(Incident, incident_id)
+        if case == "valid":
+            assert record.candidate_id == candidate_id and record.patch_hash == patch_hash
+            assert current.status == "approved"
+        else:
+            assert record is None
+            assert current.status == "awaiting_approval"
+
+
+async def test_repair_cannot_downgrade_to_artifactless_legacy_approval(repair_case, db_session, db_engine):
+    manager, registry, incident, _, _ = repair_case
+    incident_id, run_id = incident.id, incident.active_run_id
+    registry.register(PassingRunner())
+    candidate_id = (await manager.run_repair_stage(incident_id))["candidate_id"]
+    assert (await manager.run_testing_stage(incident_id))["status"] == "passed"
+    await db_session.commit()
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False, autoflush=False)
+    async with factory() as writer:
+        current = await writer.get(Incident, incident_id)
+        candidate = await writer.get(PatchCandidate, candidate_id)
+        artifact = await writer.get(Artifact, candidate.diff_artifact_id)
+        validation = await writer.scalar(select(ValidationResult).where(ValidationResult.candidate_id == candidate_id))
+        event = await writer.scalar(
+            select(IncidentEvent).where(IncidentEvent.run_id == run_id, IncidentEvent.event_type == "validating")
+        )
+        app = await writer.get(Application, current.application_id)
+        app.repository_revision = REVISION
+        current.repository_id = current.revision_id = current.snapshot_id = None
+        legacy_hash = compute_patch_hash(candidate.diff_content)
+        candidate.patch_hash = validation.patch_hash = legacy_hash
+        candidate.diff_artifact_id = None
+        artifact.is_immutable = False
+        artifact.storage_key = f"diff_{incident_id}_v{candidate.version}"
+        artifact.sha256 = legacy_hash
+        payload = json.loads(event.payload_json)
+        del payload["repair_provenance"]
+        payload["patch_hash"] = legacy_hash
+        event.payload_json = json.dumps(payload)
+        await writer.commit()
+
+    with pytest.raises(ConflictError, match="provenance"):
+        await manager.approve_candidate(incident_id, candidate_id, legacy_hash, REVISION, "approve", "reviewer", None)
+
+    async with factory() as reader:
+        assert await reader.scalar(select(ApprovalDecision)) is None
+        assert (await reader.get(Incident, incident_id)).status == "awaiting_approval"
+
+
+async def test_competing_approvals_accept_only_one(repair_case, db_session, db_engine):
+    manager, registry, incident, _, _ = repair_case
+    incident_id = incident.id
+    registry.register(PassingRunner())
+    candidate_id = (await manager.run_repair_stage(incident_id))["candidate_id"]
+    assert (await manager.run_testing_stage(incident_id))["status"] == "passed"
+    candidate = await db_session.get(PatchCandidate, candidate_id)
+    patch_hash = candidate.patch_hash
+    app = await db_session.get(Application, "app_demo")
+    app.repository_revision = REVISION
+    await db_session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False, autoflush=False)
+
+    async def approve(actor):
+        async with factory() as session:
+            return await ManagerAgent(session).approve_candidate(
+                incident_id, candidate_id, patch_hash, REVISION, "approve", actor, None
+            )
+
+    outcomes = await asyncio.gather(approve("reviewer-1"), approve("reviewer-2"), return_exceptions=True)
+    assert sum(isinstance(result, ConflictError) for result in outcomes) == 1
+    assert sum(isinstance(result, dict) and result["decision"] == "approve" for result in outcomes) == 1
+    async with factory() as reader:
+        assert len((await reader.scalars(select(ApprovalDecision))).all()) == 1
 
 
 def test_configured_registration_is_opt_in(monkeypatch):
