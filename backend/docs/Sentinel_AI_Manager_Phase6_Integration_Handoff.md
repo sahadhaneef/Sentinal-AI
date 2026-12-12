@@ -472,11 +472,12 @@ state and exact digest. `run_repair_stage` independently requires persisted
 approval, including for direct endpoint calls. Patch candidate approval and
 the existing apply gate remain separate and unchanged.
 
-Prototype limitation: the existing login endpoint accepts a role choice and
-does not authenticate against a user directory or identity provider. The
-permission check is therefore a Manager-side prototype policy, not production
-identity assurance. A real reviewer identity provider and role assignment
-remain required before relying on this gate outside the controlled prototype.
+Prototype limitation: the login endpoint checks server-configured username and
+password pairs and assigns the associated role; a role supplied by the caller
+is ignored. This is application-level credential handling, not authentication
+against an external user directory or identity provider, and is not production
+identity assurance. Configure a stable session signing secret across workers
+and restarts before relying on sessions outside the controlled prototype.
 
 ### Verification and remaining readiness
 
@@ -514,3 +515,50 @@ The Manager Phase 6 changes are **ready for review**, but not ready for joint
 integration or production use. Publishing this integration as a commit or
 creating the joint branch remains pending. SENTINEL AI remains a controlled
 working prototype.
+
+## Current Manager Phase 6 reconciliation (2026-12-12)
+
+The current Manager worktree supersedes earlier statements above that
+dispatcher fencing, review authorization, or active-run candidate binding are
+unimplemented. Manager now applies these controls:
+
+- Repair dispatch and result acceptance conditionally bind the workflow job,
+  worker, lease generation, active status, cancellation state, expiry, and
+  active incident run. Successful and failed late Repair results are rejected.
+- Approval and Apply require the candidate to be the latest appropriate
+  candidate for the active run. Conditional updates guard concurrent run or
+  status changes.
+- Start/cancel workflow APIs use `workflow:run`. That permission is assigned
+  to reviewer, admin and operator, and withheld from viewer.
+- Dispatcher retry/failure, completion and task-cancellation writes require
+  the original job ID, worker ID and lease generation, an active status, no
+  cancellation request, and an unexpired lease in the conditional update.
+
+### Deadline boundary
+
+Manager enforces its configured 120-second Diagnosis stage deadline with
+remaining-time checks and `asyncio.wait_for` around asynchronous preparation,
+worker execution and acceptance. Manager passes `request_timeout_seconds` to
+the configured worker adapter when applicable. That is a Manager-side timeout
+boundary; it does not establish that an external LLM provider enforces a
+socket/request timeout or stops inference remotely. The external provider
+implementation/runtime was not verified, so the earlier reference to a
+30-second configurable LLM socket timeout is a configuration/contract
+statement, not a verified external enforcement claim.
+
+### Current verification and limits
+
+- Full backend tests: **151 passed**.
+- Focused Diagnosis supervisor and dispatcher/concurrency tests: **49 passed**.
+- Ruff lint and changed-Python formatting: **passed**; `git diff --check`:
+  **passed**.
+- The existing migration was previously verified using fresh upgrade,
+  downgrade, re-upgrade and Alembic check. The dispatcher correction introduced
+  no schema change, so no additional migration check was necessary.
+- The repository-wide formatter still identifies 16 files. Fifteen are
+  unchanged tracked files; the Phase 6 status document was already modified
+  before this corrective work. No unrelated files were reformatted.
+- Real external Diagnosis/LLM timeout behavior and Live Code RAG remain
+  unverified. Concurrency tests use SQLite; other database engines have not
+  been verified. SENTINEL AI remains a controlled working prototype and this
+  documentation does not authorize joint integration or publication.

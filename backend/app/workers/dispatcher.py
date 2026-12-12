@@ -94,12 +94,14 @@ class WorkflowDispatcher:
                     WorkflowJob.status == "queued",
                     (WorkflowJob.status.in_(["claimed", "running"])) & (WorkflowJob.lease_expires_at < now),
                 ),
+                WorkflowJob.lease_generation == candidate.lease_generation,
                 WorkflowJob.cancel_requested.is_(False),
             )
             .values(
                 status="claimed",
                 worker_id=self.worker_id,
                 lease_expires_at=lease_until,
+                lease_generation=candidate.lease_generation + 1,
                 attempt=candidate.attempt + 1,
                 started_at=candidate.started_at or now,
                 updated_at=now,
@@ -116,18 +118,25 @@ class WorkflowDispatcher:
         session: AsyncSession,
         job_id: str,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
+        *,
+        lease_generation: int | None = None,
     ) -> bool:
-        """Renew worker lease if this worker still owns the job and it wasn't cancelled."""
+        """Renew worker lease if this worker still owns the unexpired generation and it wasn't cancelled."""
         now = datetime.now(UTC)
         lease_until = now + timedelta(seconds=lease_seconds)
+        conditions = [
+            WorkflowJob.id == job_id,
+            WorkflowJob.worker_id == self.worker_id,
+            WorkflowJob.cancel_requested.is_(False),
+            WorkflowJob.status.in_(["claimed", "running"]),
+            WorkflowJob.lease_expires_at.is_not(None),
+            WorkflowJob.lease_expires_at > now,
+        ]
+        if lease_generation is not None:
+            conditions.append(WorkflowJob.lease_generation == lease_generation)
         res = await session.execute(
             update(WorkflowJob)
-            .where(
-                WorkflowJob.id == job_id,
-                WorkflowJob.worker_id == self.worker_id,
-                WorkflowJob.cancel_requested.is_(False),
-                WorkflowJob.status.in_(["claimed", "running"]),
-            )
+            .where(*conditions)
             .values(status="running", lease_expires_at=lease_until, updated_at=now)
         )
         await session.commit()
@@ -160,6 +169,9 @@ class WorkflowDispatcher:
         """Execute a claimed WorkflowJob through automated stages with lease & cancellation checks."""
         manager = ManagerAgent(session)
         incident_id = job.incident_id
+        job_id = job.id
+        worker_id = self.worker_id
+        lease_generation = job.lease_generation
 
         try:
             # Ensure run exists
@@ -174,7 +186,7 @@ class WorkflowDispatcher:
             await session.commit()
 
             # Stage 1: Diagnosis (if still in detected/diagnosing)
-            if not await self.renew_lease(session, job.id):
+            if not await self.renew_lease(session, job.id, lease_generation=job.lease_generation):
                 return {"status": "cancelled", "incident_id": incident_id}
 
             if run.state in ("detected", "diagnosing"):
@@ -182,6 +194,7 @@ class WorkflowDispatcher:
                     incident_id,
                     lease_owner=self.worker_id,
                     job_id=job.id,
+                    lease_generation=job.lease_generation,
                 )
                 await session.refresh(run)
                 if (
@@ -189,80 +202,166 @@ class WorkflowDispatcher:
                     in ("awaiting_diagnosis_review", "manual_review", "error", "timed_out", "cancelled")
                     or run.state == "awaiting_diagnosis_review"
                 ):
-                    await self._finish_job(session, job.id, "completed")
+                    await self._finish_job(
+                        session,
+                        job_id,
+                        "completed",
+                        worker_id=worker_id,
+                        lease_generation=lease_generation,
+                    )
                     return diag_res
 
             # Stage 2 & 3: Repair -> Testing loop (only after human diagnosis approval)
             while True:
-                if not await self.renew_lease(session, job.id):
+                if not await self.renew_lease(session, job.id, lease_generation=job.lease_generation):
                     return {"status": "cancelled", "incident_id": incident_id}
 
                 await session.refresh(run)
                 if run.state in ("diagnosis_approved", "generating_patch", "revision_requested"):
-                    repair_res = await manager.run_repair_stage(incident_id)
+                    repair_res = await manager.run_repair_stage(
+                        incident_id,
+                        lease_owner=self.worker_id,
+                        job_id=job.id,
+                        lease_generation=job.lease_generation,
+                    )
                     if repair_res.get("status") in ("unresolved", "manual_review", "error", "timed_out"):
-                        await self._finish_job(session, job.id, "completed")
+                        await self._finish_job(
+                            session,
+                            job_id,
+                            "completed",
+                            worker_id=worker_id,
+                            lease_generation=lease_generation,
+                        )
                         return repair_res
 
-                if not await self.renew_lease(session, job.id):
+                if not await self.renew_lease(session, job.id, lease_generation=job.lease_generation):
                     return {"status": "cancelled", "incident_id": incident_id}
 
                 await session.refresh(run)
                 if run.state == "validating":
-                    test_res = await manager.run_testing_stage(incident_id)
+                    test_res = await manager.run_testing_stage(
+                        incident_id,
+                        lease_owner=self.worker_id,
+                        job_id=job.id,
+                        lease_generation=job.lease_generation,
+                    )
                     await session.refresh(run)
                     if run.state == "revision_requested":
                         continue
-                    await self._finish_job(session, job.id, "completed")
+                    await self._finish_job(
+                        session,
+                        job_id,
+                        "completed",
+                        worker_id=worker_id,
+                        lease_generation=lease_generation,
+                    )
                     return test_res
 
-                await self._finish_job(session, job.id, "completed")
+                await self._finish_job(
+                    session,
+                    job_id,
+                    "completed",
+                    worker_id=worker_id,
+                    lease_generation=lease_generation,
+                )
                 return {"status": run.state, "incident_id": incident_id}
 
         except asyncio.CancelledError:
-            await self._finish_job(session, job.id, "cancelled", error="Job execution cancelled.")
+            await self._finish_job(
+                session,
+                job_id,
+                "cancelled",
+                error="Job execution cancelled.",
+                worker_id=worker_id,
+                lease_generation=lease_generation,
+            )
             return {"status": "cancelled", "incident_id": incident_id}
         except Exception as exc:
             logger.exception("WorkflowJob execution error", extra={"job_id": job.id, "incident_id": incident_id})
-            await self._handle_job_failure(session, job, str(exc))
+            await self._handle_job_failure(
+                session,
+                job,
+                str(exc),
+                job_id=job_id,
+                worker_id=worker_id,
+                lease_generation=lease_generation,
+            )
             return {"status": "failed", "incident_id": incident_id, "error": str(exc)}
 
-    async def _finish_job(self, session: AsyncSession, job_id: str, status: str, error: str | None = None) -> None:
+    async def _finish_job(
+        self,
+        session: AsyncSession,
+        job_id: str,
+        status: str,
+        error: str | None = None,
+        *,
+        worker_id: str,
+        lease_generation: int,
+    ) -> bool:
+        """Finish only the active, unexpired lease generation owned by this worker."""
         now = datetime.now(UTC)
-        await session.execute(
+        values: dict[str, Any] = {"status": status, "last_error": error, "finished_at": now, "updated_at": now}
+        if status == "cancelled":
+            values["cancel_requested"] = True
+        res = await session.execute(
             update(WorkflowJob)
-            .where(WorkflowJob.id == job_id)
-            .values(status=status, last_error=error, finished_at=now, updated_at=now)
+            .where(
+                WorkflowJob.id == job_id,
+                WorkflowJob.worker_id == worker_id,
+                WorkflowJob.lease_generation == lease_generation,
+                WorkflowJob.status.in_(["claimed", "running"]),
+                WorkflowJob.cancel_requested.is_(False),
+                WorkflowJob.lease_expires_at.is_not(None),
+                WorkflowJob.lease_expires_at > now,
+            )
+            .values(**values)
         )
         await session.commit()
+        return res.rowcount == 1
 
-    async def _handle_job_failure(self, session: AsyncSession, job: WorkflowJob, error: str) -> None:
+    async def _handle_job_failure(
+        self,
+        session: AsyncSession,
+        job: WorkflowJob,
+        error: str,
+        *,
+        job_id: str,
+        worker_id: str,
+        lease_generation: int,
+    ) -> bool:
+        """Retry or fail only while the original worker lease remains current and active."""
         now = datetime.now(UTC)
+        values: dict[str, Any]
         if job.attempt < job.max_attempts:
-            # Re-queue for retry
-            await session.execute(
-                update(WorkflowJob)
-                .where(WorkflowJob.id == job.id)
-                .values(
-                    status="queued",
-                    worker_id=None,
-                    lease_expires_at=None,
-                    last_error=error,
-                    updated_at=now,
-                )
-            )
+            values = {
+                "status": "queued",
+                "worker_id": None,
+                "lease_expires_at": None,
+                "last_error": error,
+                "updated_at": now,
+            }
         else:
-            await session.execute(
-                update(WorkflowJob)
-                .where(WorkflowJob.id == job.id)
-                .values(
-                    status="failed",
-                    last_error=error,
-                    finished_at=now,
-                    updated_at=now,
-                )
+            values = {
+                "status": "failed",
+                "last_error": error,
+                "finished_at": now,
+                "updated_at": now,
+            }
+        res = await session.execute(
+            update(WorkflowJob)
+            .where(
+                WorkflowJob.id == job_id,
+                WorkflowJob.worker_id == worker_id,
+                WorkflowJob.lease_generation == lease_generation,
+                WorkflowJob.status.in_(["claimed", "running"]),
+                WorkflowJob.cancel_requested.is_(False),
+                WorkflowJob.lease_expires_at.is_not(None),
+                WorkflowJob.lease_expires_at > now,
             )
+            .values(**values)
+        )
         await session.commit()
+        return res.rowcount == 1
 
     async def recover_stale_jobs(self, session: AsyncSession) -> list[dict[str, Any]]:
         """Claim and execute any queued or expired-lease jobs after a server restart."""

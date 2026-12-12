@@ -273,6 +273,35 @@ async def test_viewer_cannot_dispatch_repair(client: AsyncClient):
     assert response.status_code == 403
 
 
+async def test_viewer_cannot_start_or_cancel_workflow(client: AsyncClient):
+    client.cookies.set("sentinel_session", create_session_token("viewer_run", role="viewer"))
+    start = await client.post("/api/v1/incidents/inc_missing/runs")
+    cancel = await client.post("/api/v1/incidents/inc_missing/workflow/cancel")
+    assert start.status_code == 403
+    assert cancel.status_code == 403
+
+
+async def test_reviewer_can_start_and_cancel_workflow(client: AsyncClient):
+    created = await client.post(
+        "/api/v1/incidents",
+        json={
+            "application_id": "app_demo",
+            "source_event_id": f"evt_{uuid.uuid4().hex[:8]}",
+            "fingerprint": f"fp_{uuid.uuid4().hex[:12]}",
+            "severity": "high",
+            "error_type": "NullReferenceError",
+            "message": "Workflow permission API fixture",
+            "repository_revision": "abc123",
+        },
+    )
+    incident_id = created.json()["data"]["id"]
+    started = await client.post(f"/api/v1/incidents/{incident_id}/runs")
+    assert started.status_code == 200, started.text
+    cancelled = await client.post(f"/api/v1/incidents/{incident_id}/workflow/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["data"]["status"] == "cancelled"
+
+
 async def test_run_all_and_direct_repair_stop_without_diagnosis_review(
     client: AsyncClient,
     db_session: AsyncSession,

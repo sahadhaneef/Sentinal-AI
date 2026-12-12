@@ -1,11 +1,15 @@
 # Manager Phase 6 corrective hardening status
 
-This is a local corrective candidate on `manager-backend`, based on commit
-`afd70db437cd93159ca0333df12e075a1c996dc0`. It is not published and is not a
-joint Diagnosis integration. The Diagnosis developer's separately named
-`READINESS_REVIEW.md` was not present in the supplied attachment, local tree, or
-the published Diagnosis commit tree. The attached blocker report and the branch's
-`DIAGNOSIS_MANAGER_HANDOFF.md` / `DIAGNOSIS_D4_INTEGRATION_PLAN.md` were used.
+This is a cumulative Manager Phase 6 corrective candidate on `manager-backend`.
+Published/committed Manager `HEAD` is `c573a18` (building on prior baseline
+`afd70db437cd93159ca0333df12e075a1c996dc0`), with newer local, **unpublished**
+changes in `backend/app/services/diagnosis_supervisor.py`,
+`backend/tests/test_diagnosis_supervisor.py`, and the two Phase 6 review
+documents. It is not a joint Diagnosis integration. The Diagnosis developer's
+separately named `READINESS_REVIEW.md` was not present in the supplied
+attachment, local tree, or the published Diagnosis commit tree. The attached
+blocker report and the branch's `DIAGNOSIS_MANAGER_HANDOFF.md` /
+`DIAGNOSIS_D4_INTEGRATION_PLAN.md` were used.
 
 ## Corrections in this candidate
 
@@ -66,6 +70,165 @@ the published Diagnosis commit tree. The attached blocker report and the branch'
 The contract below preserves the Diagnosis D4B isolated worker. It is a proposal
 for both developers to approve before adapter work or registration; it does not
 authorize importing Diagnosis into Manager or running it in Manager's process.
+
+### Exact boundary status
+
+The names in the illustrative sketch below are not all implemented Manager
+types. The exact Manager-side DTOs in this candidate are
+`InvocationAdmissionDTO`, `TrustedDiagnosisContext`, `DiagnosisReadersBundle`,
+and `TrustedDiagnosisOutcome` in `app/diagnosis/contracts.py` and
+`app/diagnosis/worker.py`. `DiagnosisInvocationContextDTO`,
+`DiagnosisReaderSnapshotDTO`, `DiagnosisRequest`, `WorkerOutcome`,
+`diagnose_from_manager()` and the spool bundle are proposed Diagnosis-side wire
+contract names. Diagnosis must review these exact fields and signatures before
+either side implements the adapter. No live database session, engine, ORM
+instance, callback closing over a session, or open transaction may cross into
+the child process.
+
+### Proposed exact DTO and call contract
+
+All wire models are strict, frozen, reject unknown fields, and encode to UTF-8
+JSON. Byte content is stored as files in the bundle (not base64 in JSON).
+Every request field below is copied from a Manager-validated admission or
+Manager-owned incident/artifact records; caller-supplied Diagnosis fields cannot
+override it.
+
+```python
+@dataclass(frozen=True)
+class DiagnosisInvocationContextDTO:
+    admission: InvocationAdmissionDTO
+    error_type: str
+    error_message: str
+    selected_log: str
+    selected_log_artifact_id: str | None
+
+@dataclass(frozen=True)
+class DiagnosisReaderSnapshotDTO:
+    admission: InvocationAdmissionDTO
+    registration: RegisteredRevisionDTO
+    manifest_entries: tuple[SourceManifestFile, ...]
+    artifact_metadata: tuple[AuthoritativeArtifactMetadataDTO, ...]
+    bundle_root: str                  # private Manager-issued spool path/handle
+    manifest_sha256: str
+    bundle_sha256: str                # SHA-256 of canonical manifest bytes
+
+async def diagnose_from_manager(
+    request: DiagnosisRequest,
+    worker: IsolatedDiagnosisWorker,
+    *,
+    context: DiagnosisInvocationContextDTO,
+    readers: DiagnosisReaderSnapshotDTO,
+    deadline_monotonic: float,
+) -> WorkerOutcome: ...
+```
+
+The existing Diagnosis `DiagnosisRequest` remains the typed domain request; its
+adapter mapping is: `incident_id`, `run_id`, `application_id`, and immutable
+`repository_revision` from admission; error type/message and selected log from
+the context DTO; manifest and content scope from the snapshot DTO. The adapter
+must assert the request's identity/revision fields equal the admission before
+launch. The process call remains
+`IsolatedDiagnosisWorker.diagnose(request, *, deadline)` with the translated
+monotonic deadline. Proposed `diagnose_from_manager` is the Diagnosis-side
+adapter facade around that call, not a Manager implementation.
+
+The current Manager result equivalent is `TrustedDiagnosisOutcome`; the
+Diagnosis native result remains `WorkerOutcome`, carrying `QualityResult` or a
+typed `ExecutionFailure`. The adapter serializes only JSON-safe strict DTOs:
+result status/outcome, hypotheses, facts, verified citations, confidence,
+uncertainty and suggested direction; provenance includes provider/model,
+retrieval status/reason, query hash, embedding profile, source/revision hashes,
+verified evidence IDs, quality findings, and duration. Non-finite numbers,
+unknown fields, raw exceptions, and unbounded strings are rejected. Manager
+revalidates all citations/content against its authoritative readers and commits
+the accepted diagnosis, provenance, execution and workflow event atomically.
+
+### Spool bundle format, ownership, and verification
+
+Manager creates a fresh private directory for each `(invocation_id,
+attempt_number, snapshot_id)` under a configured spool root with restrictive
+directory/file permissions. It never derives a path from untrusted identifiers;
+it uses a random directory name and records its handle in a Manager-owned
+in-memory launch record. Manager reads source bytes only through its scoped
+readers, verifies declared size and SHA-256, and writes the bytes with exclusive
+create semantics. Layout:
+
+```text
+<random-private-dir>/
+  request.json                 # admission scope, attempt and context IDs
+  manifest.json                # exact validated source manifest bytes
+  bundle-manifest.json         # canonical JSON, schema sentinel.spool.v1
+  files/<sha256>               # immutable verified source/artifact bytes
+```
+
+`bundle-manifest.json` contains the invocation, execution, run, incident,
+attempt, revision, snapshot IDs; manifest digest; and sorted entries of
+`{relative_path, artifact_id, sha256, size_bytes, content_type, role}`. `role`
+is `source` or `incident_artifact`. Canonicalization is UTF-8 JSON with sorted
+keys, compact separators, no NaN/Infinity, and a trailing newline excluded
+from the digest. `bundle_sha256` is the SHA-256 of those canonical bytes. The
+digest is passed in the out-of-band launch DTO, so replacing both bundle and
+its internal manifest cannot silently change the expected value.
+
+The child receives the directory handle and expected digest, opens files only
+relative to the held directory descriptor (no symlink following), rejects
+absolute paths, `..`, duplicate/case-colliding names, symlinks, hard links,
+unexpected files, oversized files, and mismatched invocation/attempt/snapshot
+scope. It recomputes the canonical bundle digest and each file's size/SHA-256
+before exposing in-memory scoped readers. Expected hashes come independently
+from Manager's verified source manifest and authoritative artifact metadata,
+not from the worker's bundle. It rejects a manifest entry whose content hash
+does not match that independent metadata. A bundle is single-use and attempt
+bound; a retry gets a fresh invocation ID, attempt 2 and fresh spool directory.
+Stale handles are rejected by checking the parent launch record and exact scope.
+
+Manager owns creation, validation, permissions and deletion. The child may read
+but may not mutate the bundle. Manager keeps it until process termination and
+reaping, then removes it in `finally`; on cancellation/timeout Manager signals
+cancellation, waits a bounded grace period, terminates, then kills if needed,
+reaps the process, closes pipes/descriptors, and removes the directory. Startup
+failure and partial preparation use the same cleanup. A startup janitor may
+remove only directories carrying a Manager-owned marker and older than the
+maximum stage window; it must never follow symlinks.
+
+### Deadline, cancellation, retry and failure rules
+
+Admission stores one absolute UTC `deadline_at`, at most 120 seconds from stage
+admission. Every preparation, manager read, serialization, child startup,
+bundle retrieval/verification, inference, result retrieval/validation, process
+reaping and cleanup consumes that same budget. Before each phase Manager
+computes `remaining = deadline_at - utc_now`; if exhausted it stops. At child
+launch Manager converts remaining once to `deadline_monotonic =
+monotonic() + remaining`; it sends that absolute monotonic deadline and never
+resets it for a retry. The 30-second configurable LLM socket timeout is capped
+by remaining stage time. Cleanup is attempted within the same budget; if it
+cannot finish before expiry, Manager continues forced termination/reaping and
+records timeout rather than accepting output.
+
+Cancellation is Manager-owned: it marks the invocation cancel-requested, sends
+a cooperative cancellation message/event to the child, then escalates to
+terminate/kill and reaps. The adapter maps `CancelledError`/explicit cancel to
+`CANCELLED`; it must not claim cancellation of server-side Ollama inference.
+Manager alone retries once, only for `TRANSIENT_PROVIDER`, `NETWORK`, or
+`PROVIDER_TIMEOUT`, only while the original absolute deadline remains, with a
+new invocation/execution identity and attempt number 2. Diagnosis must not
+retry or persist Manager operational state. Configuration, malformed provider
+response, invalid request/context/revision/artifact/citation, insufficient or
+conflicting evidence, cancellation, deadline, capacity, startup and worker
+protocol failures are terminal. Late, cancelled, superseded or stale results
+are rejected by Manager's current-invocation compare-and-set and deadline
+check. Worker process termination does not prove that remote Ollama inference
+stopped.
+
+### Total stage deadline caveat
+
+This is the proposed cross-process accounting contract. The current candidate
+enforces the 120-second timeout around the worker call and fences admission and
+acceptance, but its detached-reader/bundle preparation occurs before that
+`asyncio.wait_for` block. Therefore the current implementation does not yet
+demonstrate that preparation and cleanup are inside the 120-second wall-clock
+budget. The Diagnosis adapter and Manager supervisor must be changed and tested
+to enforce the full end-to-end budget before claiming this requirement met.
 
 ```python
 @dataclass(frozen=True)
@@ -144,25 +307,54 @@ D4B boundary and 30-second configurable LLM socket timeout remain intact. The
 Manager stage budget stays 120 seconds, with at most one eligible transient
 retry before the original absolute deadline.
 
+## Final total-stage deadline correction
+
+The follow-up deadline correction in `app/services/diagnosis_supervisor.py`
+starts one monotonic deadline before Manager invocation admission and persists
+the corresponding UTC deadline for database fencing. The same monotonic
+deadline is used for attempt 1 and the existing single eligible retry; retry
+admission carries forward the original persisted UTC deadline. Remaining time
+now bounds admission, current-invocation checks, detached-reader preparation,
+worker execution, result-current checks, the operational read-transaction
+commit, and atomic result acceptance. A preparation timeout cancels the
+preparation coroutine, marks the invocation timed out, and prevents worker
+launch. Acceptance retains the existing conditional database CAS and deadline
+predicate, so results that are late or superseded cannot be accepted.
+
+The timeout uses `asyncio.wait_for`, which propagates cancellation to
+cooperative async operations. Synchronous reader/hash/citation validation work
+cannot be interrupted while it is running on the event loop; the result is
+checked against the remaining deadline before later async steps and again by
+the atomic acceptance deadline/fencing checks. No spool-bundle implementation
+was added by this correction; the bridge remains a separately gated proposal.
+
+Focused verification added to `tests/test_diagnosis_supervisor.py` covers
+deadline expiry and cancellation during reader preparation, identical original
+deadlines across both retry attempts, cancellation fencing, and rejection of
+stale worker output. See the current turn's verification record for actual
+commands and results.
+
 ## Verification status and publication gate
 
 Verified on Python 3.12.4 (`C:\Users\delvi\AppData\Local\Python\pythoncore-3.12-64\python.exe`)
 using a fresh disposable external venv (`py312-pkg-test`, preserving
 `backend/.venv` untouched) installed via `pip install -e ".[dev]"`:
 
-- Editable install (`pip install -e ".[dev]"`): **succeeded** (exit code 0);
+- Editable install (`pip install -e ".[dev]"`): **passed** (exit code 0);
   application imports, `pytest`, and `ruff` verified.
-- Full backend pytest suite (`pytest tests/ -v`): **117 passed, 0 failed, 0 skipped**
-  (including migration tests, runtime SQLite foreign-key test, independent-session
-  concurrency tests, `test_8_human_approval`, `test_9_human_rejection`, and
-  authentication/authorization regression tests).
-- Ruff lint (`ruff check .`): **All checks passed** (0 errors).
-- Ruff format (`ruff format --check` on all modified Python files): **passed**;
+- Full backend pytest suite (`pytest tests/ -q`): **120 passed, 0 failed, 0 skipped**
+  (exit code 0; including migration tests, runtime SQLite foreign-key test,
+  independent-session concurrency tests, `test_8_human_approval`,
+  `test_9_human_rejection`, and authentication/authorization regression tests).
+- Focused supervisor tests (`pytest tests/test_diagnosis_supervisor.py -q`):
+  **13 passed, 0 failed, 0 skipped** (exit code 0).
+- Ruff lint (`ruff check .`): **All checks passed** (0 errors, exit code 0).
+- Ruff format (`ruff format --check` on changed Python files `app/services/diagnosis_supervisor.py` and `tests/test_diagnosis_supervisor.py`): **passed** (`2 files already formatted`, exit code 0);
   repo-wide `ruff format --check .` reports **16 files would be reformatted, 48 files already formatted**
   (13 unmodified baseline `.py` files and 3 `.md` files; exit code 1).
 - Alembic (`alembic upgrade head` + `alembic check` on disposable SQLite DB):
-  **No new upgrade operations detected.**
-- `git diff --check`: passed with 0 whitespace errors.
+  **No new upgrade operations detected** (exit code 0).
+- `git diff --check`: **passed** with 0 whitespace errors (exit code 0).
 
 Remaining blockers before publication/integration:
 
@@ -174,3 +366,63 @@ Remaining blockers before publication/integration:
 
 No commit, push, branch creation, migration against a project database, or
 Diagnosis/main modification was performed.
+
+## Current release reconciliation (2026-12-12)
+
+This section supersedes earlier implementation, test-count, and formatter
+statements above where they conflict with the current `manager-backend`
+worktree. Earlier counts and dispositions remain as historical records.
+
+### Current corrective controls
+
+- Repair dispatch and result acceptance are fenced by the job/incident/run
+  binding, worker ID, lease generation, active status, cancellation flag and
+  lease expiry. Conditional updates keep the lease check and final workflow
+  state change in one transaction. Repair success, agent failure, malformed
+  output, lease expiry, reassignment and cancellation have regression coverage.
+- Approval and Apply require the candidate to belong to the active run and be
+  its latest candidate. Approval requires `validated`; Apply requires
+  `approved`. Active-run/run-state/candidate-state updates are conditional.
+- `start_run` and `cancel_workflow` use the existing `workflow:run`
+  permission. The role map grants it to reviewer, admin and operator, not
+  viewer.
+- Dispatcher failure/retry, completion and task-cancellation writes use one
+  conditional update bound to the original job ID, worker ID and lease
+  generation, requiring an active status, no cancellation request and an
+  unexpired lease. Stale or cancelled workers cannot overwrite a newer claim.
+- Diagnosis result admission and acceptance use Manager-side absolute stage
+  deadlines, cancellation/supersession checks and conditional database
+  acceptance. `asyncio.wait_for` bounds Manager's async operations and worker
+  call; the same original deadline applies to its eligible retry.
+
+### Diagnosis timeout boundary and limitations
+
+The Manager-configured stage budget defaults to 120 seconds. Manager checks
+remaining time around asynchronous preparation, worker execution and result
+acceptance. It passes a remaining `request_timeout_seconds` value to a
+configured worker adapter and applies its own `asyncio.wait_for` boundary.
+This is Manager-side coroutine/deadline enforcement. The repository does not
+verify that an external Diagnosis or LLM provider uses that value to configure
+its HTTP socket/request timeout, nor that a remote inference stops after
+cancellation. Do not describe a 30-second provider socket timeout as enforced
+unless that provider implementation and its runtime behavior are separately
+verified.
+
+Independent-session concurrency coverage uses SQLite. Cross-database locking
+and production database behavior have not been verified. The isolated
+Diagnosis provider/Live Code RAG integration remains external and unverified.
+
+### Current verification
+
+- Full backend suite: **151 passed** (latest run after dispatcher fencing).
+- Focused Diagnosis supervisor and dispatcher/concurrency suites: **49 passed**.
+- Ruff lint: **passed**.
+- Ruff formatting check on changed Python files: **passed**.
+- `git diff --check`: **passed**.
+- The existing Phase 6 migration was previously checked using fresh-database
+  upgrade, downgrade, re-upgrade and Alembic check. The dispatcher correction
+  adds no schema changes, so no additional migration check was necessary.
+- Repository-wide format check still reports 16 files. Fifteen are unchanged
+  tracked files; `docs/Manager_Phase6_Corrective_Hardening_Status.md` was
+  already modified before the corrective changes. None of the changed Python
+  files require formatting. No unrelated files were reformatted.

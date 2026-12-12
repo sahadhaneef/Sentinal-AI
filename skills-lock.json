@@ -1,12 +1,19 @@
 {
-  "version": 2,
   "skills": {
     "cinetic": {
-      "source": "Leonxlnx/cinetic",
       "commit": "f4bbfc844877891fe92279d47b7874fb44d485ae",
-      "sourceType": "github",
+      "computedHash": "c7af93e0a24a8825c37976e17a76a308edf9a412d26cd8a361f843ce034f71e2",
       "skillPath": "skills/cinetic/SKILL.md",
-      "computedHash": "c7af93e0a24a8825c37976e17a76a308edf9a412d26cd8a361f843ce034f71e2"
+      "source": "Leonxlnx/cinetic",
+      "sourceType": "github"
+    },
+    "gravitas": {
+      "commit": "4901e35520ae47499c891d8ce0b8a563cc361fe7",
+      "computedHash": "5fc0d50d40b01cabaca7ed4b8473ec5fa765fc980b9ce8582b5d20caf8e8746c",
+      "skillPath": "skills/gravitas/SKILL.md",
+      "source": "udaysharmadev/Gravitas",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }

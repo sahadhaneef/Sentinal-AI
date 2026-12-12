@@ -45,6 +45,7 @@ class Settings(BaseSettings):
 
     agent_timeout_seconds: int = 120
     diagnosis_stage_timeout_seconds: int = 120
+    diagnosis_llm_timeout_seconds: float = 30.0
     max_candidate_revisions: int = 2
     monitoring_interval_seconds: int = 5
 

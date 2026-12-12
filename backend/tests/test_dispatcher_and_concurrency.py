@@ -20,6 +20,8 @@ from app.db.models import (
     DiagnosisInvocation,
     DiagnosisProvenance,
     DiagnosisReviewDecision,
+    Incident,
+    IncidentRun,
     WorkflowJob,
 )
 from app.db.session import _enable_sqlite_foreign_keys
@@ -66,6 +68,181 @@ async def test_dispatcher_atomic_claim_single_winner(db_session: AsyncSession):
     assert claimed_1 is not None
     assert claimed_1.worker_id == "worker_1"
     assert claimed_2 is None
+
+
+async def test_expired_worker_failure_does_not_requeue_job(db_session: AsyncSession):
+    incident_id = await _make_incident(db_session)
+    old_worker = WorkflowDispatcher("failure_old_expired")
+    job = await old_worker.enqueue_job(db_session, incident_id)
+    claimed = await old_worker.claim_job(db_session, job_id=job.id)
+    assert claimed is not None
+    claimed.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+    await db_session.commit()
+
+    handled = await old_worker._handle_job_failure(
+        db_session,
+        claimed,
+        "late failure",
+        job_id=claimed.id,
+        worker_id=old_worker.worker_id,
+        lease_generation=claimed.lease_generation,
+    )
+
+    refreshed = await db_session.get(WorkflowJob, claimed.id)
+    assert handled is False
+    assert refreshed.status == "claimed"
+    assert refreshed.worker_id == old_worker.worker_id
+    assert refreshed.lease_generation == claimed.lease_generation
+
+
+async def test_reassigned_worker_failure_does_not_modify_new_lease(db_session: AsyncSession):
+    incident_id = await _make_incident(db_session)
+    old_worker = WorkflowDispatcher("failure_old_reassigned")
+    new_worker = WorkflowDispatcher("failure_new_reassigned")
+    job = await old_worker.enqueue_job(db_session, incident_id)
+    old_claim = await old_worker.claim_job(db_session, job_id=job.id)
+    assert old_claim is not None
+    old_claim.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+    await db_session.commit()
+    new_claim = await new_worker.claim_job(db_session, job_id=old_claim.id)
+    assert new_claim is not None
+
+    handled = await old_worker._handle_job_failure(
+        db_session,
+        old_claim,
+        "late failure",
+        job_id=old_claim.id,
+        worker_id=old_worker.worker_id,
+        lease_generation=old_claim.lease_generation,
+    )
+
+    refreshed = await db_session.get(WorkflowJob, old_claim.id)
+    assert handled is False
+    assert refreshed.status == "claimed"
+    assert refreshed.worker_id == new_worker.worker_id
+    assert refreshed.lease_generation == new_claim.lease_generation
+    assert refreshed.lease_expires_at == new_claim.lease_expires_at
+
+
+async def test_independent_session_reassignment_blocks_late_failure(tmp_path: Path):
+    engine, factory = await _make_file_session_factory(tmp_path)
+    try:
+        async with factory() as setup_session:
+            setup_session.add(
+                Application(
+                    id="app_demo",
+                    name="Registration API",
+                    description="Failure fencing test",
+                    workspace_key="local_registration_demo",
+                    repository_revision="abc123",
+                    monitoring_enabled=True,
+                    status="degraded",
+                    supported_errors='["NullReferenceError"]',
+                )
+            )
+            await setup_session.commit()
+            incident_id = await _make_incident(setup_session)
+            old_worker = WorkflowDispatcher("failure_independent_old")
+            job = await old_worker.enqueue_job(setup_session, incident_id)
+            old_claim = await old_worker.claim_job(setup_session, job_id=job.id)
+            assert old_claim is not None
+
+        async with factory() as new_session:
+            current = await new_session.get(WorkflowJob, old_claim.id)
+            current.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+            await new_session.commit()
+            new_worker = WorkflowDispatcher("failure_independent_new")
+            new_claim = await new_worker.claim_job(new_session, job_id=old_claim.id)
+            assert new_claim is not None
+
+        async with factory() as old_session:
+            handled = await old_worker._handle_job_failure(
+                old_session,
+                old_claim,
+                "late failure from old session",
+                job_id=old_claim.id,
+                worker_id=old_worker.worker_id,
+                lease_generation=old_claim.lease_generation,
+            )
+            assert handled is False
+
+        async with factory() as check_session:
+            refreshed = await check_session.get(WorkflowJob, old_claim.id)
+            assert refreshed.status == "claimed"
+            assert refreshed.worker_id == new_worker.worker_id
+            assert refreshed.lease_generation == new_claim.lease_generation
+            assert refreshed.lease_expires_at == new_claim.lease_expires_at.replace(tzinfo=None)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("max_attempts", "expected_status"),
+    [(3, "queued"), (1, "failed")],
+)
+async def test_current_worker_failure_keeps_retry_behavior(
+    db_session: AsyncSession,
+    max_attempts: int,
+    expected_status: str,
+):
+    incident_id = await _make_incident(db_session)
+    worker = WorkflowDispatcher("failure_current")
+    job = await worker.enqueue_job(db_session, incident_id, max_attempts=max_attempts)
+    claimed = await worker.claim_job(db_session, job_id=job.id)
+    assert claimed is not None
+
+    handled = await worker._handle_job_failure(
+        db_session,
+        claimed,
+        "current worker failure",
+        job_id=claimed.id,
+        worker_id=worker.worker_id,
+        lease_generation=claimed.lease_generation,
+    )
+
+    refreshed = await db_session.get(WorkflowJob, claimed.id)
+    assert handled is True
+    assert refreshed.status == expected_status
+    assert refreshed.last_error == "current worker failure"
+    if expected_status == "queued":
+        assert refreshed.worker_id is None
+        assert refreshed.lease_expires_at is None
+    else:
+        assert refreshed.worker_id == worker.worker_id
+        assert refreshed.finished_at is not None
+
+
+async def test_cancelled_job_is_not_overwritten_by_late_failure_or_task_finish(db_session: AsyncSession):
+    incident_id = await _make_incident(db_session)
+    worker = WorkflowDispatcher("failure_cancelled")
+    job = await worker.enqueue_job(db_session, incident_id)
+    claimed = await worker.claim_job(db_session, job_id=job.id)
+    assert claimed is not None
+    assert await worker.cancel_job(db_session, incident_id, reason="cancel during execution") is True
+
+    handled = await worker._handle_job_failure(
+        db_session,
+        claimed,
+        "late failure after cancellation",
+        job_id=claimed.id,
+        worker_id=worker.worker_id,
+        lease_generation=claimed.lease_generation,
+    )
+    finished = await worker._finish_job(
+        db_session,
+        claimed.id,
+        "cancelled",
+        error="task cancellation",
+        worker_id=worker.worker_id,
+        lease_generation=claimed.lease_generation,
+    )
+
+    refreshed = await db_session.get(WorkflowJob, claimed.id)
+    assert handled is False
+    assert finished is False
+    assert refreshed.status == "cancelled"
+    assert refreshed.cancel_requested is True
+    assert refreshed.last_error == "cancel during execution"
 
 
 async def test_dispatcher_recovers_expired_lease_job(db_session: AsyncSession):
@@ -362,3 +539,717 @@ async def test_independent_sessions_concurrent_job_claim_and_patch_approval(tmp_
         assert len([r for r in approval_results if r == "conflict"]) == 1
     finally:
         await engine.dispose()
+
+
+async def _prepare_approved_diagnosis(session: AsyncSession, tmp_path: Path):
+    from app.services.diagnosis_supervisor import DiagnosisSupervisor
+
+    from .test_diagnosis_supervisor import _registered_incident, _Worker
+
+    inc, reg, _, blob_store = await _registered_incident(session, tmp_path, application_id="app_demo")
+    diag_res = await DiagnosisSupervisor(session, blob_store).execute_diagnosis(incident_id=inc.id, worker=_Worker())
+    diag = await session.get(Diagnosis, diag_res["diagnosis_id"])
+    mgr = ManagerAgent(session)
+    await mgr.review_diagnosis(
+        incident_id=inc.id,
+        diagnosis_id=diag.id,
+        run_id=diag.run_id,
+        repository_revision=diag.repository_revision,
+        diagnosis_sha256=diag.result_sha256,
+        decision="approve",
+        actor_id="rev_setup",
+        actor_role="reviewer",
+    )
+    return inc, reg, mgr
+
+
+async def _prepare_proposed_candidate(session: AsyncSession, tmp_path: Path):
+    from app.db.models import PatchCandidate
+
+    inc, reg, mgr = await _prepare_approved_diagnosis(session, tmp_path)
+    repair_res = await mgr.run_repair_stage(inc.id)
+    cand = await session.get(PatchCandidate, repair_res["candidate_id"])
+    assert cand is not None
+    assert cand.revision_id == inc.revision_id
+    assert cand.snapshot_id == inc.snapshot_id
+    return inc, reg, mgr, cand
+
+
+async def _move_incident_to_new_active_run(session: AsyncSession, incident: Incident, old_run: IncidentRun):
+    old_run.state = "unresolved"
+    old_run.finished_at = datetime.now(UTC)
+    incident.status = "unresolved"
+    incident.current_stage = "unresolved"
+    await session.commit()
+    return await ManagerAgent(session).start_run(incident.id, "new_run")
+
+
+async def test_previous_run_candidate_cannot_be_approved_or_applied(db_session: AsyncSession, tmp_path):
+    from app.db.models import ApprovalDecision, IncidentRun, ValidationResult
+
+    inc, _, mgr, candidate = await _prepare_proposed_candidate(db_session, tmp_path)
+    await mgr.run_testing_stage(inc.id)
+    previous_run = await db_session.get(IncidentRun, candidate.run_id)
+    await _move_incident_to_new_active_run(db_session, inc, previous_run)
+
+    with pytest.raises(CandidateStaleError):
+        await mgr.approve_candidate(
+            inc.id, candidate.id, candidate.patch_hash, candidate.base_revision, "approve", "reviewer", "old"
+        )
+
+    candidate.status = "approved"
+    inc.status = "approved"
+    inc.current_stage = "approved"
+    active_run = await db_session.get(IncidentRun, inc.active_run_id)
+    active_run.state = "approved"
+    db_session.add(
+        ApprovalDecision(
+            incident_id=inc.id,
+            candidate_id=candidate.id,
+            patch_hash=candidate.patch_hash,
+            base_revision=candidate.base_revision,
+            decision="approve",
+            actor_id="reviewer",
+        )
+    )
+    db_session.add(
+        ValidationResult(
+            candidate_id=candidate.id,
+            patch_hash=candidate.patch_hash,
+            status="passed",
+            checks_json='[{"name":"ok","status":"passed","exit_code":0}]',
+        )
+    )
+    await db_session.commit()
+    with pytest.raises(CandidateStaleError):
+        await mgr.apply_approved_patch(inc.id, candidate.id, candidate.patch_hash, candidate.base_revision)
+
+
+async def test_superseded_candidate_cannot_be_approved(db_session: AsyncSession, tmp_path):
+    from app.db.models import PatchCandidate
+
+    inc, _, mgr, candidate = await _prepare_proposed_candidate(db_session, tmp_path)
+    await mgr.run_testing_stage(inc.id)
+    replacement = PatchCandidate(
+        incident_id=inc.id,
+        run_id=candidate.run_id,
+        version=candidate.version + 1,
+        base_revision=candidate.base_revision,
+        patch_hash="sha256:" + "b" * 64,
+        diff_content=candidate.diff_content,
+        changed_files_json=candidate.changed_files_json,
+        rationale="superseding candidate",
+        status="validated",
+    )
+    db_session.add(replacement)
+    await db_session.commit()
+    with pytest.raises(CandidateStaleError):
+        await mgr.approve_candidate(
+            inc.id, candidate.id, candidate.patch_hash, candidate.base_revision, "approve", "reviewer", "old"
+        )
+
+
+async def test_revision_revoked_during_repair(db_session: AsyncSession, tmp_path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import Incident, PatchCandidate, RegisteredRevision
+
+    inc, _, mgr = await _prepare_approved_diagnosis(db_session, tmp_path)
+    registry = get_registry()
+    orig_repair = registry.get(AgentType.REPAIR)
+
+    class _RevokingRepairAgent(AgentProtocol):
+        agent_type = AgentType.REPAIR
+        name = "revoking_repair"
+        owner = "test"
+        responsibility = "test"
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            r = await db_session.get(RegisteredRevision, inc.revision_id)
+            r.status = "revoked"
+            await db_session.commit()
+            return await orig_repair.execute(inp)
+
+    registry.register(_RevokingRepairAgent())
+    try:
+        res = await mgr.run_repair_stage(inc.id)
+        assert res["status"] == "manual_review"
+        refreshed_inc = await db_session.get(Incident, inc.id)
+        assert refreshed_inc.status == "manual_review"
+        cands = (await db_session.scalars(select(PatchCandidate).where(PatchCandidate.incident_id == inc.id))).all()
+        assert cands == []
+    finally:
+        registry.register(orig_repair)
+
+
+@pytest.mark.parametrize("lease_change", ["expired", "reassigned", "cancelled"])
+@pytest.mark.parametrize("late_success", [True, False])
+async def test_repair_late_result_is_fenced(
+    db_session: AsyncSession,
+    tmp_path,
+    lease_change: str,
+    late_success: bool,
+):
+    from app.agents.registry import AgentOutput, AgentProtocol, AgentType, get_registry
+    from app.db.models import AgentExecution, PatchCandidate
+
+    inc, _, mgr = await _prepare_approved_diagnosis(db_session, tmp_path)
+    inc_id = inc.id
+    dispatcher = WorkflowDispatcher("repair_worker_old")
+    job = await dispatcher.enqueue_job(db_session, inc_id)
+    claimed = await dispatcher.claim_job(db_session, job_id=job.id)
+    assert claimed is not None
+    run = await db_session.get(IncidentRun, inc.active_run_id)
+    claimed.run_id = run.id
+    await db_session.commit()
+
+    registry = get_registry()
+    original = registry.get(AgentType.REPAIR)
+    takeover = WorkflowDispatcher("repair_worker_new")
+
+    class _LateRepairAgent(AgentProtocol):
+        agent_type = AgentType.REPAIR
+        name = "late_repair"
+        owner = "test"
+        responsibility = "test"
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            current_job = await db_session.get(WorkflowJob, claimed.id)
+            if lease_change in ("expired", "reassigned"):
+                current_job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+                await db_session.commit()
+                if lease_change == "reassigned":
+                    replacement = await takeover.claim_job(db_session, job_id=claimed.id)
+                    assert replacement is not None
+                    assert replacement.lease_generation == claimed.lease_generation + 1
+                    replacement.run_id = run.id
+                    await db_session.commit()
+            else:
+                await dispatcher.cancel_job(db_session, inc_id, reason="cancel during Repair")
+                await ManagerAgent(db_session).cancel_run(inc_id, actor_id="test_cancel")
+
+            if late_success:
+                return await original.execute(inp)
+            return AgentOutput(success=False, error="late Repair failure")
+
+    registry.register(_LateRepairAgent())
+    try:
+        with pytest.raises(ConflictError):
+            await mgr.run_repair_stage(
+                inc_id,
+                lease_owner=dispatcher.worker_id,
+                job_id=claimed.id,
+                lease_generation=claimed.lease_generation,
+            )
+
+        await db_session.refresh(inc)
+        await db_session.refresh(run)
+        candidates = (
+            await db_session.scalars(select(PatchCandidate).where(PatchCandidate.incident_id == inc_id))
+        ).all()
+        executions = (
+            await db_session.scalars(
+                select(AgentExecution).where(AgentExecution.run_id == run.id, AgentExecution.agent_type == "repair")
+            )
+        ).all()
+        assert candidates == []
+        assert executions == []
+        if lease_change == "cancelled":
+            assert inc.status == "cancelled"
+            assert run.state == "cancelled"
+        else:
+            assert inc.status == "generating_patch"
+            assert run.state == "generating_patch"
+    finally:
+        registry.register(original)
+
+
+async def test_repair_reassignment_from_independent_session_rejects_late_result(tmp_path: Path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import AgentExecution, Incident, PatchCandidate
+
+    engine, factory = await _make_file_session_factory(tmp_path)
+    registry = get_registry()
+    original = registry.get(AgentType.REPAIR)
+    try:
+        async with factory() as setup_session:
+            setup_session.add(
+                Application(
+                    id="app_demo",
+                    name="Registration API",
+                    description="Repair lease concurrency test",
+                    workspace_key="local_registration_demo",
+                    repository_revision="abc123",
+                    monitoring_enabled=True,
+                    status="degraded",
+                    supported_errors='["NullReferenceError"]',
+                )
+            )
+            await setup_session.commit()
+            inc, _, mgr = await _prepare_approved_diagnosis(setup_session, tmp_path)
+            incident_id = inc.id
+            run_id = inc.active_run_id
+            old_worker = WorkflowDispatcher("repair_independent_old")
+            job = await old_worker.enqueue_job(setup_session, incident_id)
+            claimed = await old_worker.claim_job(setup_session, job_id=job.id)
+            assert claimed is not None
+            claimed.run_id = run_id
+            await setup_session.commit()
+
+        takeover = WorkflowDispatcher("repair_independent_new")
+
+        class _LateRepairAgent(AgentProtocol):
+            agent_type = AgentType.REPAIR
+            name = "independent_late_repair"
+            owner = "test"
+            responsibility = "test"
+            inputs = []
+            outputs = []
+
+            async def execute(self, inp):
+                async with factory() as other_session:
+                    other_job = await other_session.get(WorkflowJob, claimed.id)
+                    other_job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+                    await other_session.commit()
+                    replacement = await takeover.claim_job(other_session, job_id=claimed.id)
+                    assert replacement is not None
+                    assert replacement.lease_generation == claimed.lease_generation + 1
+                    replacement.run_id = run_id
+                    await other_session.commit()
+                return await original.execute(inp)
+
+        registry.register(_LateRepairAgent())
+        async with factory() as repair_session:
+            with pytest.raises(ConflictError):
+                await ManagerAgent(repair_session).run_repair_stage(
+                    incident_id,
+                    lease_owner=old_worker.worker_id,
+                    job_id=claimed.id,
+                    lease_generation=claimed.lease_generation,
+                )
+
+        async with factory() as check_session:
+            candidates = (
+                await check_session.scalars(select(PatchCandidate).where(PatchCandidate.incident_id == incident_id))
+            ).all()
+            executions = (
+                await check_session.scalars(
+                    select(AgentExecution).where(AgentExecution.run_id == run_id, AgentExecution.agent_type == "repair")
+                )
+            ).all()
+            incident = await check_session.get(Incident, incident_id)
+            assert candidates == []
+            assert executions == []
+            assert incident.status == "generating_patch"
+    finally:
+        registry.register(original)
+        await engine.dispose()
+
+
+async def test_revision_revoked_during_testing_preserves_audit_and_marks_stale(db_session: AsyncSession, tmp_path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import Incident, IncidentEvent, PatchCandidate, RegisteredRevision, ValidationResult
+
+    inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
+    registry = get_registry()
+    orig_testing = registry.get(AgentType.TESTING)
+
+    class _RevokingTestingAgent(AgentProtocol):
+        agent_type = AgentType.TESTING
+        name = "revoking_testing"
+        owner = "test"
+        responsibility = "test"
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            r = await db_session.get(RegisteredRevision, inc.revision_id)
+            r.status = "revoked"
+            await db_session.commit()
+            return await orig_testing.execute(inp)
+
+    registry.register(_RevokingTestingAgent())
+    try:
+        res = await mgr.run_testing_stage(inc.id)
+        assert res["status"] == "manual_review"
+        assert res["all_passed"] is False
+
+        refreshed_cand = await db_session.get(PatchCandidate, cand.id)
+        assert refreshed_cand.status == "stale"
+
+        refreshed_inc = await db_session.get(Incident, inc.id)
+        assert refreshed_inc.status == "manual_review"
+
+        vr = await db_session.scalar(select(ValidationResult).where(ValidationResult.candidate_id == cand.id))
+        assert vr is not None
+        assert vr.status == "rejected"
+
+        ev = await db_session.scalar(
+            select(IncidentEvent).where(
+                IncidentEvent.incident_id == inc.id,
+                IncidentEvent.event_type == "testing_rejected_revoked",
+            )
+        )
+        assert ev is not None
+    finally:
+        registry.register(orig_testing)
+
+
+async def test_revision_revoked_after_testing_before_approval(db_session: AsyncSession, tmp_path):
+    from app.db.models import ApprovalDecision, PatchCandidate, RegisteredRevision
+
+    inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
+    test_res = await mgr.run_testing_stage(inc.id)
+    assert test_res["all_passed"] is True
+
+    reg_row = await db_session.get(RegisteredRevision, inc.revision_id)
+    reg_row.status = "revoked"
+    await db_session.commit()
+
+    with pytest.raises(CandidateStaleError):
+        await mgr.approve_candidate(inc.id, cand.id, cand.patch_hash, cand.base_revision, "approve", "rev_1", "ok")
+
+    refreshed_cand = await db_session.get(PatchCandidate, cand.id)
+    assert refreshed_cand.status == "stale"
+    assert await db_session.scalar(select(ApprovalDecision).where(ApprovalDecision.candidate_id == cand.id)) is None
+
+
+async def test_revision_revoked_after_approval_before_apply(db_session: AsyncSession, tmp_path):
+    from app.db.models import PatchCandidate, RegisteredRevision
+
+    inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
+    test_res = await mgr.run_testing_stage(inc.id)
+    assert test_res["all_passed"] is True
+
+    await mgr.approve_candidate(inc.id, cand.id, cand.patch_hash, cand.base_revision, "approve", "rev_1", "ok")
+
+    reg_row = await db_session.get(RegisteredRevision, inc.revision_id)
+    reg_row.status = "revoked"
+    await db_session.commit()
+
+    with pytest.raises(CandidateStaleError):
+        await mgr.apply_approved_patch(inc.id, cand.id, cand.patch_hash, cand.base_revision)
+
+    refreshed_cand = await db_session.get(PatchCandidate, cand.id)
+    assert refreshed_cand.status == "stale"
+
+
+async def test_testing_lease_expiry_rejects_acceptance(db_session: AsyncSession, tmp_path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import Incident, IncidentEvent, PatchCandidate, ValidationResult
+
+    inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
+    inc_id = inc.id
+    cand_id = cand.id
+    disp = WorkflowDispatcher("worker_exp")
+    job = await disp.enqueue_job(db_session, inc_id)
+    claimed = await disp.claim_job(db_session, job_id=job.id)
+    assert claimed is not None
+
+    registry = get_registry()
+    orig_testing = registry.get(AgentType.TESTING)
+
+    class _ExpiringTestingAgent(AgentProtocol):
+        agent_type = AgentType.TESTING
+        name = "expiring_testing"
+        owner = "test"
+        responsibility = "test"
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            j = await db_session.get(WorkflowJob, claimed.id)
+            j.lease_expires_at = datetime.now(UTC) - timedelta(seconds=10)
+            await db_session.commit()
+            return await orig_testing.execute(inp)
+
+    registry.register(_ExpiringTestingAgent())
+    try:
+        with pytest.raises(ConflictError):
+            await mgr.run_testing_stage(
+                inc_id,
+                lease_owner=disp.worker_id,
+                job_id=claimed.id,
+                lease_generation=claimed.lease_generation,
+            )
+
+        refreshed_cand = await db_session.get(PatchCandidate, cand_id)
+        assert refreshed_cand.status == "proposed"
+        refreshed_inc = await db_session.get(Incident, inc_id)
+        assert refreshed_inc.status == "validating"
+        vr = await db_session.scalar(select(ValidationResult).where(ValidationResult.candidate_id == cand_id))
+        assert vr is not None and vr.status == "rejected"
+        ev = await db_session.scalar(
+            select(IncidentEvent).where(
+                IncidentEvent.incident_id == inc_id,
+                IncidentEvent.event_type == "testing_result_rejected",
+            )
+        )
+        assert ev is not None
+    finally:
+        registry.register(orig_testing)
+
+
+async def test_testing_lease_reassigned_rejects_old_worker(db_session: AsyncSession, tmp_path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import PatchCandidate
+
+    inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
+    inc_id = inc.id
+    cand_id = cand.id
+    w1 = WorkflowDispatcher("worker_old")
+    w2 = WorkflowDispatcher("worker_new")
+    job = await w1.enqueue_job(db_session, inc_id)
+    claimed_1 = await w1.claim_job(db_session, job_id=job.id)
+    assert claimed_1 is not None and claimed_1.lease_generation == 1
+
+    registry = get_registry()
+    orig_testing = registry.get(AgentType.TESTING)
+
+    class _ReassignTestingAgent(AgentProtocol):
+        agent_type = AgentType.TESTING
+        name = "reassign_testing"
+        owner = "test"
+        responsibility = "test"
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            j = await db_session.get(WorkflowJob, claimed_1.id)
+            j.lease_expires_at = datetime.now(UTC) - timedelta(seconds=10)
+            await db_session.commit()
+            claimed_2 = await w2.claim_job(db_session, job_id=claimed_1.id)
+            assert claimed_2 is not None
+            assert claimed_2.worker_id == "worker_new"
+            assert claimed_2.lease_generation == 2
+            return await orig_testing.execute(inp)
+
+    registry.register(_ReassignTestingAgent())
+    try:
+        with pytest.raises(ConflictError):
+            await mgr.run_testing_stage(
+                inc_id,
+                lease_owner=w1.worker_id,
+                job_id=claimed_1.id,
+                lease_generation=claimed_1.lease_generation,
+            )
+        refreshed_cand = await db_session.get(PatchCandidate, cand_id)
+        assert refreshed_cand.status == "proposed"
+    finally:
+        registry.register(orig_testing)
+
+
+async def test_old_worker_submits_late_successful_testing_result(db_session: AsyncSession, tmp_path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import Incident, PatchCandidate, ValidationResult
+
+    inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
+    w1 = WorkflowDispatcher("worker_1")
+    w2 = WorkflowDispatcher("worker_2")
+    job = await w1.enqueue_job(db_session, inc.id)
+    claimed_1 = await w1.claim_job(db_session, job_id=job.id)
+    assert claimed_1 is not None
+
+    # Expire w1 and let w2 claim and complete testing
+    claimed_1.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+    await db_session.commit()
+    claimed_2 = await w2.claim_job(db_session, job_id=job.id)
+    assert claimed_2 is not None
+
+    res_2 = await mgr.run_testing_stage(
+        inc.id,
+        lease_owner=w2.worker_id,
+        job_id=claimed_2.id,
+        lease_generation=claimed_2.lease_generation,
+    )
+    assert res_2["all_passed"] is True
+
+    # Old worker w1 attempts late submission (simulating completed execution)
+    registry = get_registry()
+    orig_testing = registry.get(AgentType.TESTING)
+
+    class _LateSuccessAgent(AgentProtocol):
+        agent_type = AgentType.TESTING
+        name = "late_testing"
+        owner = "test"
+        responsibility = "test"
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            return await orig_testing.execute(inp)
+
+    registry.register(_LateSuccessAgent())
+    try:
+        with pytest.raises(ConflictError):
+            await mgr.run_testing_stage(
+                inc.id,
+                lease_owner=w1.worker_id,
+                job_id=claimed_1.id,
+                lease_generation=claimed_1.lease_generation,
+            )
+        refreshed_cand = await db_session.get(PatchCandidate, cand.id)
+        assert refreshed_cand.status == "validated"
+        refreshed_inc = await db_session.get(Incident, inc.id)
+        assert refreshed_inc.status == "awaiting_approval"
+        passed_vr = await db_session.scalar(
+            select(ValidationResult).where(
+                ValidationResult.candidate_id == cand.id, ValidationResult.status == "passed"
+            )
+        )
+        assert passed_vr is not None
+    finally:
+        registry.register(orig_testing)
+
+
+async def test_cancellation_during_testing_rejects_acceptance(db_session: AsyncSession, tmp_path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import Incident, PatchCandidate
+
+    inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
+    inc_id = inc.id
+    cand_id = cand.id
+    disp = WorkflowDispatcher("worker_cancel")
+    job = await disp.enqueue_job(db_session, inc_id)
+    claimed = await disp.claim_job(db_session, job_id=job.id)
+    assert claimed is not None
+
+    registry = get_registry()
+    orig_testing = registry.get(AgentType.TESTING)
+
+    class _CancellingTestingAgent(AgentProtocol):
+        agent_type = AgentType.TESTING
+        name = "cancelling_testing"
+        owner = "test"
+        responsibility = "test"
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            await disp.cancel_job(db_session, inc_id, reason="User cancelled during testing")
+            return await orig_testing.execute(inp)
+
+    registry.register(_CancellingTestingAgent())
+    try:
+        with pytest.raises(ConflictError):
+            await mgr.run_testing_stage(
+                inc_id,
+                lease_owner=disp.worker_id,
+                job_id=claimed.id,
+                lease_generation=claimed.lease_generation,
+            )
+        refreshed_cand = await db_session.get(PatchCandidate, cand_id)
+        assert refreshed_cand.status == "proposed"
+        refreshed_inc = await db_session.get(Incident, inc_id)
+        assert refreshed_inc.status == "validating"
+    finally:
+        registry.register(orig_testing)
+
+
+async def test_concurrent_testing_result_acceptance_independent_sessions(tmp_path):
+    from app.db.models import PatchCandidate
+
+    db_path = Path(tmp_path) / "concurrent_testing.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"timeout": 30})
+    event.listen(engine.sync_engine, "connect", _enable_sqlite_foreign_keys)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        async with factory() as setup_session:
+            inc, _, _, cand = await _prepare_proposed_candidate(setup_session, tmp_path)
+            inc_id = inc.id
+            cand_id = cand.id
+
+        async def _accept_in_own_session() -> str:
+            async with factory() as s:
+                try:
+                    res = await ManagerAgent(s).run_testing_stage(inc_id)
+                    return f"accepted:{res['all_passed']}"
+                except ConflictError:
+                    return "conflict"
+
+        results = await asyncio.gather(_accept_in_own_session(), _accept_in_own_session())
+        assert sorted(results) == ["accepted:True", "conflict"]
+
+        async with factory() as check_session:
+            final_cand = await check_session.get(PatchCandidate, cand_id)
+            assert final_cand.status == "validated"
+    finally:
+        await engine.dispose()
+
+
+async def test_candidate_identity_or_hash_changes_before_testing_acceptance(db_session: AsyncSession, tmp_path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import PatchCandidate
+
+    inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
+    inc_id = inc.id
+    cand_id = cand.id
+    registry = get_registry()
+    orig_testing = registry.get(AgentType.TESTING)
+
+    class _MutatingCandidateTestingAgent(AgentProtocol):
+        agent_type = AgentType.TESTING
+        name = "mutating_cand_testing"
+        owner = "test"
+        responsibility = "test"
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            c = await db_session.get(PatchCandidate, cand_id)
+            c.patch_hash = "sha256:tampered"
+            await db_session.commit()
+            return await orig_testing.execute(inp)
+
+    registry.register(_MutatingCandidateTestingAgent())
+    try:
+        with pytest.raises(ConflictError):
+            await mgr.run_testing_stage(inc_id)
+        refreshed_cand = await db_session.get(PatchCandidate, cand_id)
+        assert refreshed_cand.status == "proposed"
+    finally:
+        registry.register(orig_testing)
+
+
+async def test_lease_renewal_with_expired_generation_or_expired_lease_fails(db_session: AsyncSession):
+    inc_id = await _make_incident(db_session)
+    w1 = WorkflowDispatcher("worker_1")
+    w2 = WorkflowDispatcher("worker_2")
+    job = await w1.enqueue_job(db_session, inc_id)
+    claimed_1 = await w1.claim_job(db_session, job_id=job.id)
+    assert claimed_1 is not None and claimed_1.lease_generation == 1
+
+    # Expired lease cannot be renewed even by same worker and generation
+    claimed_1.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+    await db_session.commit()
+    assert await w1.renew_lease(db_session, claimed_1.id, lease_generation=1) is False
+
+    # Worker 2 reclaims (generation -> 2); Worker 1 cannot renew with generation=1
+    claimed_2 = await w2.claim_job(db_session, job_id=claimed_1.id)
+    assert claimed_2 is not None and claimed_2.lease_generation == 2
+    assert await w1.renew_lease(db_session, claimed_1.id, lease_generation=1) is False
+    assert await w2.renew_lease(db_session, claimed_2.id, lease_generation=1) is False
+
+
+async def test_valid_heartbeat_renewals_preserve_current_generation(db_session: AsyncSession):
+    inc_id = await _make_incident(db_session)
+    w1 = WorkflowDispatcher("worker_heartbeat")
+    job = await w1.enqueue_job(db_session, inc_id)
+    claimed = await w1.claim_job(db_session, job_id=job.id)
+    assert claimed is not None and claimed.lease_generation == 1
+
+    assert await w1.renew_lease(db_session, claimed.id, lease_generation=1) is True
+    assert await w1.renew_lease(db_session, claimed.id, lease_generation=1) is True
+
+    refreshed = await db_session.get(WorkflowJob, claimed.id)
+    assert refreshed is not None
+    assert refreshed.lease_generation == 1
+    assert refreshed.status == "running"
+    assert refreshed.worker_id == "worker_heartbeat"

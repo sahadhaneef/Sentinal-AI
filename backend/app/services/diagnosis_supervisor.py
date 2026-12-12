@@ -6,6 +6,7 @@ import asyncio
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Any
 
 from sqlalchemy import select, update
@@ -289,6 +290,7 @@ class DiagnosisSupervisor:
         *,
         lease_owner: str | None = None,
         job_id: str | None = None,
+        lease_generation: int | None = None,
     ) -> bool:
         """Check authoritative DB state for active, uncancelled, unexpired, un-superseded admission."""
         now = datetime.now(UTC)
@@ -327,13 +329,17 @@ class DiagnosisSupervisor:
             return False
 
         if job_id is not None:
+            if lease_owner is None:
+                return False
             job = await self.session.scalar(select(WorkflowJob).where(WorkflowJob.id == job_id))
             if (
                 job is None
                 or job.cancel_requested
                 or job.status not in {"claimed", "running"}
-                or (lease_owner is not None and job.worker_id != lease_owner)
-                or (job.lease_expires_at is not None and _ensure_aware_utc(job.lease_expires_at) <= now)
+                or job.worker_id != lease_owner
+                or job.lease_expires_at is None
+                or _ensure_aware_utc(job.lease_expires_at) <= now
+                or (lease_generation is not None and job.lease_generation != lease_generation)
             ):
                 return False
 
@@ -411,6 +417,7 @@ class DiagnosisSupervisor:
         error_code: str | None = None,
         error_message: str | None = None,
         duration_ms: int = 0,
+        cancel_requested: bool = False,
     ) -> None:
         now = datetime.now(UTC)
         inv_result = await self.session.execute(
@@ -435,6 +442,7 @@ class DiagnosisSupervisor:
                 failure_kind=failure_kind.value if failure_kind else None,
                 error_code=error_code,
                 error_message=error_message,
+                cancel_requested=cancel_requested,
                 updated_at=now,
             )
         )
@@ -499,9 +507,13 @@ class DiagnosisSupervisor:
         manifest_sha256: str,
         lease_owner: str | None = None,
         job_id: str | None = None,
+        lease_generation: int | None = None,
+        deadline_monotonic: float | None = None,
     ) -> Diagnosis:
         """Atomically CAS-accept a verified Diagnosis result, provenance, execution, and state."""
         now = datetime.now(UTC)
+        if deadline_monotonic is not None and monotonic() >= deadline_monotonic:
+            raise ConflictError("Diagnosis deadline expired before atomic acceptance.")
         if now >= _ensure_aware_utc(admission.deadline_at):
             raise ConflictError("Diagnosis invocation deadline expired before acceptance.")
         if outcome.used_test_fallback or outcome.audit_event_id is not None:
@@ -577,20 +589,26 @@ class DiagnosisSupervisor:
 
             # 2. Lease fence check if dispatched by WorkflowDispatcher
             if job_id is not None:
-                job_cas = await self.session.execute(
-                    update(WorkflowJob)
-                    .where(
-                        WorkflowJob.id == job_id,
-                        WorkflowJob.cancel_requested.is_(False),
-                        WorkflowJob.status.in_(["claimed", "running"]),
-                        *([WorkflowJob.worker_id == lease_owner] if lease_owner is not None else []),
-                    )
-                    .values(updated_at=now)
-                )
+                if lease_owner is None:
+                    raise ConflictError("WorkflowJob lease_owner is required when job_id is supplied.")
+                job_conditions = [
+                    WorkflowJob.id == job_id,
+                    WorkflowJob.cancel_requested.is_(False),
+                    WorkflowJob.status.in_(["claimed", "running"]),
+                    WorkflowJob.worker_id == lease_owner,
+                    WorkflowJob.lease_expires_at.is_not(None),
+                ]
+                if lease_generation is not None:
+                    job_conditions.append(WorkflowJob.lease_generation == lease_generation)
+                job_cas = await self.session.execute(update(WorkflowJob).where(*job_conditions).values(updated_at=now))
                 if job_cas.rowcount != 1:
                     raise ConflictError("WorkflowJob lease lost or cancelled before Diagnosis acceptance.")
                 job_row = await self.session.scalar(select(WorkflowJob).where(WorkflowJob.id == job_id))
-                if job_row and job_row.lease_expires_at and _ensure_aware_utc(job_row.lease_expires_at) <= now:
+                if (
+                    job_row is None
+                    or job_row.lease_expires_at is None
+                    or _ensure_aware_utc(job_row.lease_expires_at) <= now
+                ):
                     raise ConflictError("WorkflowJob lease expired before Diagnosis acceptance.")
 
             # 3. Conditional CAS on active IncidentRun and Incident
@@ -719,10 +737,14 @@ class DiagnosisSupervisor:
                 )
             )
 
+            if (deadline_monotonic is not None and monotonic() >= deadline_monotonic) or datetime.now(
+                UTC
+            ) >= _ensure_aware_utc(admission.deadline_at):
+                raise TimeoutError("Diagnosis stage deadline expired before atomic commit.")
             await self.session.commit()
             await self.session.refresh(diag)
             return diag
-        except Exception:
+        except BaseException:
             await self.session.rollback()
             raise
 
@@ -734,13 +756,28 @@ class DiagnosisSupervisor:
         actor_id: str = "manager",
         lease_owner: str | None = None,
         job_id: str | None = None,
+        lease_generation: int | None = None,
     ) -> dict[str, Any]:
         """Run full supervised Diagnosis lifecycle: admission -> detached reads -> single retry -> CAS accept."""
-        admission = await self.admit_invocation(
-            incident_id=incident_id,
-            worker_kind=getattr(worker, "worker_kind", "diagnosis_trusted_v1"),
-            actor_id=actor_id,
-            lease_owner=lease_owner,
+        # Start the one stage budget before admission. The persisted UTC deadline
+        # is for cross-process fencing; this monotonic deadline governs elapsed
+        # time locally and is never reset for the retry.
+        stage_started_monotonic = monotonic()
+        stage_started_at = datetime.now(UTC)
+        settings = get_settings()
+        stage_budget = float(settings.diagnosis_stage_timeout_seconds)
+        llm_request_timeout = float(settings.diagnosis_llm_timeout_seconds)
+        deadline_monotonic = stage_started_monotonic + stage_budget
+        deadline_at = stage_started_at + timedelta(seconds=stage_budget)
+        admission = await asyncio.wait_for(
+            self.admit_invocation(
+                incident_id=incident_id,
+                worker_kind=getattr(worker, "worker_kind", "diagnosis_trusted_v1"),
+                actor_id=actor_id,
+                lease_owner=lease_owner,
+                deadline_at=deadline_at,
+            ),
+            timeout=self._remaining(deadline_monotonic),
         )
 
         last_failure_kind: DiagnosisFailureKind | None = None
@@ -748,17 +785,49 @@ class DiagnosisSupervisor:
 
         for attempt in (1, 2):
             if attempt == 2:
-                admission = await self.admit_invocation(
-                    incident_id=incident_id,
-                    worker_kind=getattr(worker, "worker_kind", "diagnosis_trusted_v1"),
-                    actor_id=actor_id,
-                    attempt_number=2,
-                    deadline_at=admission.deadline_at,
-                    lease_owner=lease_owner,
-                    supersede_invocation_id=admission.invocation_id,
-                )
+                try:
+                    admission = await asyncio.wait_for(
+                        self.admit_invocation(
+                            incident_id=incident_id,
+                            worker_kind=getattr(worker, "worker_kind", "diagnosis_trusted_v1"),
+                            actor_id=actor_id,
+                            attempt_number=2,
+                            deadline_at=admission.deadline_at,
+                            lease_owner=lease_owner,
+                            supersede_invocation_id=admission.invocation_id,
+                        ),
+                        timeout=self._remaining(deadline_monotonic),
+                    )
+                except TimeoutError:
+                    return await self._transition_failure_state(
+                        admission,
+                        target_state="timed_out",
+                        reason="Diagnosis stage deadline expired while admitting the retry.",
+                    )
 
-            if not await self.is_invocation_current(admission, lease_owner=lease_owner, job_id=job_id):
+            try:
+                invocation_current = await asyncio.wait_for(
+                    self.is_invocation_current(
+                        admission,
+                        lease_owner=lease_owner,
+                        job_id=job_id,
+                        lease_generation=lease_generation,
+                    ),
+                    timeout=self._remaining(deadline_monotonic),
+                )
+            except TimeoutError:
+                await self.mark_invocation_failed(
+                    admission,
+                    status="timed_out",
+                    failure_kind=DiagnosisFailureKind.DEADLINE,
+                    error_message="Diagnosis stage deadline expired before reader preparation.",
+                )
+                return await self._transition_failure_state(
+                    admission,
+                    target_state="timed_out",
+                    reason="Diagnosis stage deadline expired before reader preparation.",
+                )
+            if not invocation_current:
                 expired = datetime.now(UTC) >= _ensure_aware_utc(admission.deadline_at)
                 terminal_status = "timed_out" if expired else "cancelled"
                 await self.mark_invocation_failed(
@@ -775,10 +844,45 @@ class DiagnosisSupervisor:
                     )
                 return {"stage": "diagnosing", "status": "cancelled", "invocation_id": admission.invocation_id}
 
-            if not await self.mark_running(admission):
+            try:
+                marked_running = await asyncio.wait_for(
+                    self.mark_running(admission), timeout=self._remaining(deadline_monotonic)
+                )
+            except TimeoutError:
+                await self.mark_invocation_failed(
+                    admission,
+                    status="timed_out",
+                    failure_kind=DiagnosisFailureKind.DEADLINE,
+                    error_message="Diagnosis stage deadline expired before reader preparation.",
+                )
+                return await self._transition_failure_state(
+                    admission,
+                    target_state="timed_out",
+                    reason="Diagnosis stage deadline expired before reader preparation.",
+                )
+            if not marked_running:
                 return {"stage": "diagnosing", "status": "cancelled", "invocation_id": admission.invocation_id}
 
-            detached_readers = await self.store.build_detached_readers(admission)
+            try:
+                detached_readers = await asyncio.wait_for(
+                    self.store.build_detached_readers(admission),
+                    timeout=self._remaining(deadline_monotonic),
+                )
+            except asyncio.CancelledError:
+                await self._mark_cancelled(admission, "Diagnosis cancelled during detached-reader preparation.")
+                raise
+            except TimeoutError:
+                await self.mark_invocation_failed(
+                    admission,
+                    status="timed_out",
+                    failure_kind=DiagnosisFailureKind.DEADLINE,
+                    error_message="Diagnosis stage deadline expired during detached-reader preparation.",
+                )
+                return await self._transition_failure_state(
+                    admission,
+                    target_state="timed_out",
+                    reason="Diagnosis stage deadline expired during preparation.",
+                )
             bundle = DiagnosisReadersBundle(
                 revisions=detached_readers,
                 manifests=detached_readers,
@@ -786,6 +890,8 @@ class DiagnosisSupervisor:
                 artifact_metadata=detached_readers,
                 artifacts=detached_readers,
             )
+            if monotonic() >= deadline_monotonic:
+                raise TimeoutError("Diagnosis deadline expired before registered revision lookup.")
             registration = detached_readers.resolve_registered_revision(
                 RegisteredRevisionRequest(
                     application_id=admission.application_id,
@@ -793,6 +899,8 @@ class DiagnosisSupervisor:
                     revision_id=admission.revision_id,
                 )
             )
+            if monotonic() >= deadline_monotonic:
+                raise TimeoutError("Diagnosis deadline expired before manifest lookup.")
             manifest_resp = detached_readers.read_registered_manifest(
                 ManifestReadRequest(
                     application_id=admission.application_id,
@@ -814,8 +922,29 @@ class DiagnosisSupervisor:
                 registration,
                 manifest_resp,
             )
+            if monotonic() >= deadline_monotonic:
+                raise TimeoutError("Diagnosis deadline expired after manifest verification.")
 
-            incident = await self.session.scalar(select(Incident).where(Incident.id == incident_id))
+            try:
+                incident = await asyncio.wait_for(
+                    self.session.scalar(select(Incident).where(Incident.id == incident_id)),
+                    timeout=self._remaining(deadline_monotonic),
+                )
+            except asyncio.CancelledError:
+                await self._mark_cancelled(admission, "Diagnosis cancelled while loading trusted context.")
+                raise
+            except TimeoutError:
+                await self.mark_invocation_failed(
+                    admission,
+                    status="timed_out",
+                    failure_kind=DiagnosisFailureKind.DEADLINE,
+                    error_message="Diagnosis stage deadline expired while loading trusted context.",
+                )
+                return await self._transition_failure_state(
+                    admission,
+                    target_state="timed_out",
+                    reason="Diagnosis stage deadline expired while loading trusted context.",
+                )
             if incident is None:
                 raise NotFoundError("Incident")
             context = TrustedDiagnosisContext(
@@ -831,9 +960,25 @@ class DiagnosisSupervisor:
 
             # Reader construction and context loading may open an operational read
             # transaction. End it before handing control to model inference.
-            await self.session.commit()
+            try:
+                await asyncio.wait_for(self.session.commit(), timeout=self._remaining(deadline_monotonic))
+            except asyncio.CancelledError:
+                await self._mark_cancelled(admission, "Diagnosis cancelled while closing reader transaction.")
+                raise
+            except TimeoutError:
+                await self.mark_invocation_failed(
+                    admission,
+                    status="timed_out",
+                    failure_kind=DiagnosisFailureKind.DEADLINE,
+                    error_message="Diagnosis stage deadline expired while closing the reader transaction.",
+                )
+                return await self._transition_failure_state(
+                    admission,
+                    target_state="timed_out",
+                    reason="Diagnosis stage deadline expired while closing the reader transaction.",
+                )
 
-            remaining = (_ensure_aware_utc(admission.deadline_at) - datetime.now(UTC)).total_seconds()
+            remaining = self._remaining(deadline_monotonic)
             if remaining <= 0:
                 await self.mark_invocation_failed(
                     admission,
@@ -850,8 +995,13 @@ class DiagnosisSupervisor:
             started = datetime.now(UTC)
             try:
                 outcome = await asyncio.wait_for(
-                    worker.diagnose(admission, bundle, context),
-                    timeout=remaining,
+                    worker.diagnose(
+                        admission,
+                        bundle,
+                        context,
+                        request_timeout_seconds=min(llm_request_timeout, remaining),
+                    ),
+                    timeout=min(llm_request_timeout, remaining),
                 )
             except asyncio.CancelledError:
                 await self.mark_invocation_failed(
@@ -874,7 +1024,7 @@ class DiagnosisSupervisor:
                 return await self._transition_failure_state(
                     admission,
                     target_state="timed_out",
-                    reason="Diagnosis worker exceeded 120s stage deadline.",
+                    reason="Diagnosis worker request or total stage deadline expired.",
                 )
             except Exception as exc:
                 duration_ms = int((datetime.now(UTC) - started).total_seconds() * 1000)
@@ -891,7 +1041,30 @@ class DiagnosisSupervisor:
                     reason=f"Diagnosis worker failure: {exc}",
                 )
 
-            if not await self.is_invocation_current(admission, lease_owner=lease_owner, job_id=job_id):
+            try:
+                invocation_current = await asyncio.wait_for(
+                    self.is_invocation_current(
+                        admission,
+                        lease_owner=lease_owner,
+                        job_id=job_id,
+                        lease_generation=lease_generation,
+                    ),
+                    timeout=self._remaining(deadline_monotonic),
+                )
+            except TimeoutError:
+                await self.mark_invocation_failed(
+                    admission,
+                    status="timed_out",
+                    failure_kind=DiagnosisFailureKind.DEADLINE,
+                    error_message="Diagnosis result arrived after the stage deadline.",
+                    duration_ms=outcome.duration_ms,
+                )
+                return await self._transition_failure_state(
+                    admission,
+                    target_state="timed_out",
+                    reason="Diagnosis result arrived after the stage deadline.",
+                )
+            if not invocation_current:
                 expired = datetime.now(UTC) >= _ensure_aware_utc(admission.deadline_at)
                 terminal_status = "timed_out" if expired else "cancelled"
                 await self.mark_invocation_failed(
@@ -920,17 +1093,18 @@ class DiagnosisSupervisor:
                     error_message=last_error_msg,
                     duration_ms=outcome.duration_ms,
                 )
-                if (
-                    attempt == 1
-                    and outcome.failure_kind.retry_eligible
-                    and datetime.now(UTC) < _ensure_aware_utc(admission.deadline_at)
-                ):
+                stage_expired = monotonic() >= deadline_monotonic
+                if attempt == 1 and outcome.failure_kind.retry_eligible and not stage_expired:
                     logger.info(
                         "Retrying eligible transient Diagnosis failure within original deadline",
                         extra={"incident_id": incident_id, "failure_kind": outcome.failure_kind.value},
                     )
                     continue
-                target_state = "timed_out" if outcome.failure_kind == DiagnosisFailureKind.DEADLINE else "manual_review"
+                target_state = (
+                    "timed_out"
+                    if outcome.failure_kind == DiagnosisFailureKind.DEADLINE or stage_expired
+                    else "manual_review"
+                )
                 return await self._transition_failure_state(
                     admission,
                     target_state=target_state,
@@ -944,6 +1118,19 @@ class DiagnosisSupervisor:
                 outcome=outcome,
                 source_reader=detached_readers,
             )
+            if monotonic() >= deadline_monotonic:
+                await self.mark_invocation_failed(
+                    admission,
+                    status="timed_out",
+                    failure_kind=DiagnosisFailureKind.DEADLINE,
+                    error_message="Diagnosis deadline expired during citation verification.",
+                    duration_ms=outcome.duration_ms,
+                )
+                return await self._transition_failure_state(
+                    admission,
+                    target_state="timed_out",
+                    reason="Diagnosis deadline expired during citation verification.",
+                )
             if citation_errors:
                 reason = "; ".join(citation_errors)
                 await self.mark_invocation_failed(
@@ -960,14 +1147,34 @@ class DiagnosisSupervisor:
                     reason=f"Citation verification failed: {reason}",
                 )
 
-            diag = await self.accept_diagnosis_atomically(
-                admission=admission,
-                outcome=outcome,
-                manifest_artifact_id=registration.manifest_artifact_id,
-                manifest_sha256=registration.manifest_sha256,
-                lease_owner=lease_owner,
-                job_id=job_id,
-            )
+            try:
+                diag = await asyncio.wait_for(
+                    self.accept_diagnosis_atomically(
+                        admission=admission,
+                        outcome=outcome,
+                        manifest_artifact_id=registration.manifest_artifact_id,
+                        manifest_sha256=registration.manifest_sha256,
+                        lease_owner=lease_owner,
+                        job_id=job_id,
+                        lease_generation=lease_generation,
+                    ),
+                    timeout=self._remaining(deadline_monotonic),
+                )
+            except asyncio.CancelledError:
+                await self._mark_cancelled(admission, "Diagnosis cancelled during result acceptance.")
+                raise
+            except TimeoutError:
+                await self.mark_invocation_failed(
+                    admission,
+                    status="timed_out",
+                    failure_kind=DiagnosisFailureKind.DEADLINE,
+                    error_message="Diagnosis stage deadline expired during atomic result acceptance.",
+                )
+                return await self._transition_failure_state(
+                    admission,
+                    target_state="timed_out",
+                    reason="Diagnosis stage deadline expired during result acceptance.",
+                )
             return {
                 "stage": "diagnosing",
                 "status": "awaiting_diagnosis_review" if diag.status == "completed" else "manual_review",
@@ -981,6 +1188,23 @@ class DiagnosisSupervisor:
             admission,
             target_state="manual_review",
             reason=last_error_msg or (last_failure_kind.value if last_failure_kind else "Diagnosis failed."),
+        )
+
+    @staticmethod
+    def _remaining(deadline_monotonic: float) -> float:
+        remaining = deadline_monotonic - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Diagnosis stage deadline expired.")
+        return remaining
+
+    async def _mark_cancelled(self, admission: InvocationAdmissionDTO, reason: str) -> None:
+        await self.session.rollback()
+        await self.mark_invocation_failed(
+            admission,
+            status="cancelled",
+            failure_kind=DiagnosisFailureKind.CANCELLED,
+            error_message=reason,
+            cancel_requested=True,
         )
 
     @staticmethod

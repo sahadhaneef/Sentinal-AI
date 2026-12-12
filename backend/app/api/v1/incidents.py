@@ -489,7 +489,7 @@ async def get_incident_events(incident_id: str, request: Request, db: AsyncSessi
 @router.post("/incidents/{incident_id}/runs", response_model=ApiResponse[dict])
 async def start_run(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     verify_csrf(request)
-    actor = require_actor(request)
+    actor = require_permission(request, "workflow:run").actor_id
     request_id = getattr(request.state, "request_id", "")
     idempotency_key = request.headers.get("Idempotency-Key") or request.headers.get("X-Idempotency-Key")
     manager = ManagerAgent(db)
@@ -628,7 +628,7 @@ async def run_full_workflow(incident_id: str, request: Request, db: AsyncSession
 async def cancel_workflow(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Cancel an active workflow run and any queued/running dispatcher jobs."""
     verify_csrf(request)
-    actor = require_actor(request)
+    actor = require_permission(request, "workflow:run").actor_id
     request_id = getattr(request.state, "request_id", "")
     from ...workers.dispatcher import get_dispatcher
 

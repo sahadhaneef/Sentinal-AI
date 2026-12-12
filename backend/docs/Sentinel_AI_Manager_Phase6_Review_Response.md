@@ -1,8 +1,8 @@
 # Sentinel AI Manager Phase 6 Review Response
 
-Review baseline: published Manager commit `afd70db437cd93159ca0333df12e075a1c996dc0`.
+Review baseline: published Manager commit `c573a18` (building on prior baseline `afd70db437cd93159ca0333df12e075a1c996dc0`).
 
-This is a local corrective candidate on `manager-backend`. No changes were committed, pushed, merged, or made to the Diagnosis branch. The Manager-to-Diagnosis bridge remains a proposal pending review by both developers; joint integration has not started.
+This is a cumulative corrective candidate on `manager-backend` with newer local, **unpublished** changes in `backend/app/services/diagnosis_supervisor.py`, `backend/tests/test_diagnosis_supervisor.py`, and the two Phase 6 review documents. No changes were committed, pushed, merged, or made to `main`, `Diagno-Agent`, or `Repair-Agent-Integration`. The Manager-to-Diagnosis bridge remains a proposal pending review by both developers; D4C.2, D4C.3, and joint integration remain on hold.
 
 ## 1. The two skipped tests
 
@@ -20,46 +20,18 @@ These are workflow-state-dependent skips, not intentional skips or explicit envi
 ## 2. Git state and local changes
 
 - Branch: `manager-backend`
-- HEAD: `afd70db437cd93159ca0333df12e075a1c996dc0`
-- Upstream: `origin/manager-backend`; local HEAD equals its tracking ref.
-- Commits after `afd70db`: none.
-- HEAD differs from `origin/manager-backend`: no.
-- Additional local changes: yes, the uncommitted files below. `origin/HEAD` points at a different default-branch commit and is not this branch's upstream; the comparison above uses `origin/manager-backend`.
-
-Modified tracked files:
+- HEAD: `c573a18` (`Harden Phase 6 manager backend integration`, building on `afd70db437cd93159ca0333df12e075a1c996dc0`)
+- Additional local, **unpublished** changes on top of `c573a18`:
 
 ```text
-backend/.env.example
-backend/README.md
-backend/app/api/v1/approvals.py
-backend/app/api/v1/auth.py
-backend/app/api/v1/incidents.py
-backend/app/core/config.py
-backend/app/core/security.py
-backend/app/db/session.py
-backend/app/diagnosis/contracts.py
-backend/app/diagnosis/worker.py
-backend/app/main.py
-backend/app/services/diagnosis_supervisor.py
-backend/app/services/manager.py
-backend/pyproject.toml
-backend/tests/conftest.py
-backend/tests/test_agents_and_workflow.py
-backend/tests/test_diagnosis_contracts.py
-backend/tests/test_diagnosis_supervisor.py
-backend/tests/test_dispatcher_and_concurrency.py
-backend/tests/test_integration.py
-backend/tests/test_security.py
+M backend/app/services/diagnosis_supervisor.py
+M backend/docs/Manager_Phase6_Corrective_Hardening_Status.md
+M backend/docs/Sentinel_AI_Manager_Phase6_Review_Response.md
+M backend/tests/test_diagnosis_supervisor.py
+M skills-lock.json
 ```
 
-Untracked files:
-
-```text
-backend/docs/Manager_Phase6_Corrective_Hardening_Status.md
-backend/docs/Sentinel_AI_Manager_Phase6_Review_Response.md
-```
-
-There are no other files shown by `git status --short`. `git diff --check` completed without whitespace errors; Git emitted line-ending conversion warnings for several modified files.
+`git diff --check` completed without whitespace errors (exit code 0); Git emitted line-ending conversion warnings for modified files.
 
 ## 3. Authentication remediation
 
@@ -76,6 +48,42 @@ Authorization is checked at the action routes: diagnosis review requires `diagno
 The local candidate updates login/session handling, adds the explicit development-only reviewer switch, adds action-level permission checks (`diagnosis:review`, `patch:approve`, `patch:apply`, `workflow:run`), and adds regression coverage for caller-selected role escalation, unconfigured accounts, invalid signed claims, unauthenticated callers in both development (default `development_auto_reviewer_session=False`) and production (`app_env="production"`), unauthorized Diagnosis review, unauthorized repair, patch approval versus application, and the development-session setting. All security regression tests executed and passed under Python 3.12.4.
 
 ## 4. Manager-to-Diagnosis contract review
+
+### Exact proposed bridge contract for Diagnosis-side review
+
+The full proposed contract, including exact candidate DTO fields and function
+signature, deterministic spool layout, ownership, independent hash validation,
+safe path handling, cleanup, typed request/result mappings, cancellation, retry
+classification and full-stage deadline accounting is documented in
+`Manager_Phase6_Corrective_Hardening_Status.md` under “Proposed worker bridge
+for mutual approval.” That document distinguishes current Manager types from
+proposed Diagnosis adapter types. Its key exact points are:
+
+- `InvocationAdmissionDTO`, `TrustedDiagnosisContext`,
+  `DiagnosisReadersBundle`, and `TrustedDiagnosisOutcome` are the current
+  Manager contracts. `DiagnosisInvocationContextDTO`,
+  `DiagnosisReaderSnapshotDTO`, `DiagnosisRequest`, `WorkerOutcome`, and
+  `diagnose_from_manager(...)` describe the proposed Diagnosis boundary and
+  require Diagnosis developer approval before implementation.
+- The Diagnosis request identity and immutable revision are derived from the
+  Manager admission. The source manifest and authoritative artifact metadata
+  independently supply expected file hashes. No database session, ORM object,
+  engine or open transaction enters the isolated process.
+- Manager creates a fresh attempt-bound, read-only spool bundle. Diagnosis
+  rejects traversal, links, unexpected files, scope mismatches, stale handles,
+  and any content or bundle hash mismatch. Manager deletes it only after child
+  exit/reaping, including timeout, cancellation and startup-failure paths.
+- The total 120-second deadline includes preparation, launch, retrieval,
+  inference, result validation and cleanup; retries use a new invocation and
+  attempt identity but retain the original absolute deadline. Manager alone
+  retries explicitly eligible transient failures, at most once. The document
+  explicitly flags that this is not fully enforced by the current candidate:
+  detached reads happen before its worker-call timeout, so code changes and
+  verification are required before this boundary can be claimed implemented.
+
+This gives the Diagnosis developer complete proposed contract text in the
+repository for inspection. It is not approval or evidence of a functioning
+cross-branch adapter.
 
 ### Manager contract as implemented locally
 
@@ -119,18 +127,20 @@ The proposed bridge sketch is in `Manager_Phase6_Corrective_Hardening_Status.md`
 
 ### Exact verification results
 
-- Full backend pytest suite (`pytest tests/ -v` under Python 3.12.4): **117 passed, 0 failed, 0 skipped**.
-  - Migration tests (`test_migrations.py`): 3 passed.
+- Editable install (`pip install -e ".[dev]"` under Python 3.12.4): **passed** (exit code 0; application imports, `pytest`, and `ruff` verified).
+- Full backend pytest suite (`pytest tests/ -q` under Python 3.12.4): **120 passed, 0 failed, 0 skipped** (exit code 0).
+  - Focused supervisor tests (`pytest tests/test_diagnosis_supervisor.py -q`): **13 passed, 0 failed, 0 skipped** (exit code 0; covering total-stage 120s deadline expiry/cancellation during reader preparation, identical original deadlines across both retry attempts, cancellation fencing, and stale worker output rejection).
+  - Migration tests (`test_migrations.py`): passed.
   - Runtime SQLite foreign-key test (`test_operational_sqlite_connection_enforces_foreign_keys`): passed.
-  - Dispatcher & independent-session concurrency tests (`test_dispatcher_and_concurrency.py`): 7 passed (including file-backed SQLite concurrent `accept_diagnosis_atomically`, `review_diagnosis`, `claim_job`, and `approve_candidate`).
-  - Human approval/rejection workflow tests (`test_8_human_approval`, `test_9_human_rejection`): 2 passed (exercising Diagnosis -> Diagnosis review gate -> Repair -> Testing -> Patch approval/rejection gate -> Apply/blocked Apply).
-  - Security & auth regression tests (`test_security.py`): 17 passed.
-- Ruff lint (`ruff check .`): **All checks passed** (0 errors).
-- Ruff format (`ruff format --check` on all modified Python files): **passed**.
+  - Dispatcher & independent-session concurrency tests (`test_dispatcher_and_concurrency.py`): passed (including file-backed SQLite concurrent `accept_diagnosis_atomically`, `review_diagnosis`, `claim_job`, and `approve_candidate`).
+  - Human approval/rejection workflow tests (`test_8_human_approval`, `test_9_human_rejection`): passed (exercising Diagnosis -> Diagnosis review gate -> Repair -> Testing -> Patch approval/rejection gate -> Apply/blocked Apply).
+  - Security & auth regression tests (`test_security.py`): passed.
+- Ruff lint (`ruff check .`): **All checks passed** (0 errors, exit code 0).
+- Ruff format (`ruff format --check` on changed Python files `app/services/diagnosis_supervisor.py` and `tests/test_diagnosis_supervisor.py`): **passed** (`2 files already formatted`, exit code 0).
 - Ruff format repo-wide (`ruff format --check .`): **16 files would be reformatted, 48 files already formatted** (13 unmodified baseline `.py` files and 3 `.md` files; exit code 1).
-- Alembic (`alembic upgrade head` + `alembic check` on disposable SQLite DB): **No new upgrade operations detected.**
-- `git diff --check`: passed with 0 whitespace errors; Git reported LF->CRLF warnings on modified files.
-- Actual isolated Diagnosis worker (`IsolatedDiagnosisWorker`) and Live Code RAG integration: **incomplete / not executed** (pending mutual bridge approval).
+- Alembic (`alembic upgrade head` + `alembic check` on disposable SQLite DB): **No new upgrade operations detected** (exit code 0).
+- `git diff --check`: **passed** with 0 whitespace errors (exit code 0); Git reported LF->CRLF warnings on modified files.
+- Actual isolated Diagnosis worker (`IsolatedDiagnosisWorker`) and Live Code RAG integration: **incomplete / not executed** (D4C.2 and D4C.3 remain on hold pending mutual bridge approval).
 
 ### Decisions and evidence needed from Sahad
 
@@ -141,3 +151,46 @@ The proposed bridge sketch is in `Manager_Phase6_Corrective_Hardening_Status.md`
 5. The Manager developer should review the local security and workflow changes and their tests. Integration remains gated on this review and mutual approval of the contracts.
 
 No joint integration should begin until both developers approve the contracts.
+
+## Current implementation and verification reconciliation (2026-12-12)
+
+The historical counts and unresolved dispositions above describe earlier
+snapshots. For the current `manager-backend` worktree, the corrective controls
+are implemented as follows:
+
+- Diagnosis results are subject to the Manager's absolute stage deadline,
+  cancellation and supersession checks, plus conditional transactional
+  acceptance. Repair dispatch and both Repair result paths are fenced by job,
+  worker, lease generation, cancellation, expiry and active-run state.
+- Patch approval and Apply both bind the candidate to the current active run
+  and latest candidate for that run. Approval and Apply use conditional state
+  transitions to guard concurrent run changes.
+- Workflow start/cancel require the established `workflow:run` permission.
+  Reviewer, admin and operator have it; viewer does not.
+- Dispatcher retry/failure, completion and task-cancellation state changes are
+  conditional on the original job ID, worker and lease generation, active job
+  status, uncancelled state and unexpired lease.
+
+Diagnosis deadlines must be described at the correct boundary. Manager applies
+its own 120-second default stage deadline using remaining-time checks and
+`asyncio.wait_for` around asynchronous work and the configured worker call. It
+passes `request_timeout_seconds` to the configured adapter when supported and
+requires the configured callable to accept that argument. This does not prove
+that an external LLM provider enforces a socket/request timeout or stops remote
+inference on cancellation. The external provider implementation and runtime
+behavior were not verified here; therefore no 30-second provider socket
+timeout is claimed.
+
+Current verification: full backend suite **151 passed**; focused Diagnosis
+supervisor plus dispatcher/concurrency suites **49 passed**; Ruff lint passed;
+Ruff format check on changed Python files passed; `git diff --check` passed.
+The repository-wide format check still reports 16 files: 15 are unchanged
+tracked files and the remaining file, this status document, was already
+modified before the corrective implementation. No unrelated file was
+reformatted. The existing migration was previously verified through fresh
+upgrade, downgrade, re-upgrade and Alembic check; the latest dispatcher change
+has no schema change and required no additional migration check.
+
+Remaining limits: real external Diagnosis/LLM provider timeout enforcement and
+Live Code RAG operation are unverified; database concurrency testing is
+SQLite-based and does not establish behavior on other database engines.

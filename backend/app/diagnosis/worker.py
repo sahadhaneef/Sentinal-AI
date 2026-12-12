@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -125,6 +127,8 @@ class TrustedDiagnosisWorker(Protocol):
         admission: InvocationAdmissionDTO,
         readers: DiagnosisReadersBundle,
         context: TrustedDiagnosisContext,
+        *,
+        request_timeout_seconds: float | None = None,
     ) -> TrustedDiagnosisOutcome:
         """Execute isolated diagnosis over detached readers within the admitted deadline."""
 
@@ -151,9 +155,27 @@ class ExternalDiagnosisWorkerAdapter:
         admission: InvocationAdmissionDTO,
         readers: DiagnosisReadersBundle,
         context: TrustedDiagnosisContext,
+        *,
+        request_timeout_seconds: float | None = None,
     ) -> TrustedDiagnosisOutcome:
         started = monotonic()
-        raw = await self._worker_fn(admission, readers, context)
+        timeout = request_timeout_seconds
+        try:
+            parameters = inspect.signature(self._worker_fn).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        supports_timeout = "request_timeout_seconds" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+        )
+        if timeout is not None and not supports_timeout:
+            raise TypeError("Configured Diagnosis worker must accept request_timeout_seconds.")
+        request = self._worker_fn(
+            admission,
+            readers,
+            context,
+            **({"request_timeout_seconds": timeout} if supports_timeout else {}),
+        )
+        raw = await asyncio.wait_for(request, timeout=timeout) if timeout is not None else await request
         elapsed_ms = max(0, int((monotonic() - started) * 1000))
         if isinstance(raw, TrustedDiagnosisOutcome):
             return raw
@@ -287,11 +309,33 @@ class RegisteredDiagnosisAgent(AgentProtocol):
         admission: InvocationAdmissionDTO,
         readers: DiagnosisReadersBundle,
         context: TrustedDiagnosisContext,
+        *,
+        request_timeout_seconds: float | None = None,
     ) -> TrustedDiagnosisOutcome:
         self._status = AgentStatus.RUNNING
         self._current_task = f"Diagnosing {admission.incident_id} ({admission.attempt_number})"
         try:
-            outcome = await self.worker.diagnose(admission, readers, context)
+            method = self.worker.diagnose
+            try:
+                parameters = inspect.signature(method).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            supports_timeout = "request_timeout_seconds" in parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+            )
+            if request_timeout_seconds is not None and not supports_timeout:
+                raise TypeError("Configured Diagnosis worker must accept request_timeout_seconds.")
+            request = method(
+                admission,
+                readers,
+                context,
+                **({"request_timeout_seconds": request_timeout_seconds} if supports_timeout else {}),
+            )
+            outcome = (
+                await asyncio.wait_for(request, timeout=request_timeout_seconds)
+                if request_timeout_seconds
+                else await request
+            )
             self._status = AgentStatus.ERROR if outcome.failure_kind else AgentStatus.COMPLETED
             self._last_activity = f"Completed invocation {admission.invocation_id} for {admission.incident_id}"
             return outcome
@@ -307,8 +351,10 @@ class RegisteredDiagnosisAgent(AgentProtocol):
         admission: InvocationAdmissionDTO,
         readers: DiagnosisReadersBundle,
         context: TrustedDiagnosisContext,
+        *,
+        request_timeout_seconds: float | None = None,
     ) -> TrustedDiagnosisOutcome:
-        return await self.execute_trusted(admission, readers, context)
+        return await self.execute_trusted(admission, readers, context, request_timeout_seconds=request_timeout_seconds)
 
     async def execute(self, inp: AgentInput) -> AgentOutput:
         """AgentProtocol fallback error if invoked directly outside DiagnosisSupervisor."""
