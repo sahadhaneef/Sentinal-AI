@@ -119,9 +119,11 @@ class WorkflowDispatcher:
         job_id: str,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         *,
-        lease_generation: int | None = None,
+        lease_generation: int,
     ) -> bool:
         """Renew worker lease if this worker still owns the unexpired generation and it wasn't cancelled."""
+        if lease_generation is None:
+            return False
         now = datetime.now(UTC)
         lease_until = now + timedelta(seconds=lease_seconds)
         conditions = [
@@ -132,8 +134,7 @@ class WorkflowDispatcher:
             WorkflowJob.lease_expires_at.is_not(None),
             WorkflowJob.lease_expires_at > now,
         ]
-        if lease_generation is not None:
-            conditions.append(WorkflowJob.lease_generation == lease_generation)
+        conditions.append(WorkflowJob.lease_generation == lease_generation)
         res = await session.execute(
             update(WorkflowJob)
             .where(*conditions)

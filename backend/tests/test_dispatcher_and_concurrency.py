@@ -1238,6 +1238,24 @@ async def test_lease_renewal_with_expired_generation_or_expired_lease_fails(db_s
     assert await w2.renew_lease(db_session, claimed_2.id, lease_generation=1) is False
 
 
+async def test_lease_renewal_requires_a_generation(db_session: AsyncSession):
+    incident_id = await _make_incident(db_session)
+    worker = WorkflowDispatcher("worker_missing_generation")
+    job = await worker.enqueue_job(db_session, incident_id)
+    claimed = await worker.claim_job(db_session, job_id=job.id)
+    assert claimed is not None
+
+    with pytest.raises(TypeError):
+        await worker.renew_lease(db_session, claimed.id)
+    assert await worker.renew_lease(db_session, claimed.id, lease_generation=None) is False
+
+    refreshed = await db_session.get(WorkflowJob, claimed.id)
+    assert refreshed is not None
+    assert refreshed.status == "claimed"
+    assert refreshed.lease_generation == claimed.lease_generation
+    assert refreshed.lease_expires_at == claimed.lease_expires_at
+
+
 async def test_valid_heartbeat_renewals_preserve_current_generation(db_session: AsyncSession):
     inc_id = await _make_incident(db_session)
     w1 = WorkflowDispatcher("worker_heartbeat")
