@@ -147,11 +147,13 @@ class OllamaProvider:
             error.close()
             raise ReasoningUnavailable("Local provider HTTP failure", kind=kind) from None
         except TimeoutError:
+            self.control.checkpoint("provider_timeout")
             raise ReasoningUnavailable(
                 "Local provider timed out", kind=FailureKind.PROVIDER_TIMEOUT
             ) from None
         except urllib.error.URLError as error:
             if isinstance(error.reason, (TimeoutError, socket.timeout)):
+                self.control.checkpoint("provider_timeout")
                 kind = FailureKind.PROVIDER_TIMEOUT
             elif isinstance(error.reason, (ConnectionError, socket.gaierror)):
                 kind = FailureKind.NETWORK

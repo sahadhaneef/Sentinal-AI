@@ -7,6 +7,9 @@ from urllib.parse import urlsplit
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+MIN_PROVIDER_TIMEOUT_SECONDS = 0.1
+MAX_PROVIDER_TIMEOUT_SECONDS = 120.0
+
 
 class DiagnosisSettings(BaseSettings):
     """Use process SENTINEL_DIAGNOSIS_* variables; never silently download a model."""
@@ -17,7 +20,12 @@ class DiagnosisSettings(BaseSettings):
     provider: Literal["disabled", "ollama"] = "disabled"
     model: str = ""
     base_url: str = "http://127.0.0.1:11434"
-    timeout_seconds: float = Field(default=30, ge=0.1, le=120, allow_inf_nan=False)
+    timeout_seconds: float = Field(
+        default=30,
+        ge=MIN_PROVIDER_TIMEOUT_SECONDS,
+        le=MAX_PROVIDER_TIMEOUT_SECONDS,
+        allow_inf_nan=False,
+    )
     max_response_bytes: int = Field(default=65536, ge=1024, le=262144)
     allow_test_fallback: bool = False
 

@@ -14,6 +14,7 @@ from app.agents.diagnosis.execution.errors import ExecutionFailure, FailureKind
 from app.agents.diagnosis.execution.standalone import StandaloneFactory, StandaloneStorage
 from app.agents.diagnosis.quality.contracts import QualityResult
 from app.agents.diagnosis.quality.service import QualityDiagnosisService
+from app.agents.diagnosis.reasoning.config import DiagnosisSettings
 from app.agents.diagnosis.reasoning.contracts import DiagnosisRequest, ReasoningContext
 from app.agents.diagnosis.reasoning.providers import ReasoningUnavailable
 from app.core.config import Settings
@@ -30,10 +31,17 @@ class FixtureFactory:
 
     @classmethod
     def for_scenario(
-        cls, scenario: Scenario, marker: Path, mode: str = "normal"
+        cls,
+        scenario: Scenario,
+        marker: Path,
+        mode: str = "normal",
+        *,
+        diagnosis: DiagnosisSettings | None = None,
     ) -> "FixtureFactory":
         return cls(
-            StandaloneFactory.from_settings(scenario.harness.settings, scenario.harness.rag),
+            StandaloneFactory.from_settings(
+                scenario.harness.settings, scenario.harness.rag, diagnosis
+            ),
             str(marker),
             mode,
         )
@@ -92,7 +100,8 @@ class FixtureFactory:
                 engine,
                 settings,
                 rag,
-                provider=Reasoner(),
+                config=DiagnosisSettings.model_validate_json(self.configuration.diagnosis_json),
+                provider=None if mode == "http" else Reasoner(),
                 control=control,
                 failure_observer=observe,
             )

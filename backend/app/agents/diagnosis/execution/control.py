@@ -25,6 +25,7 @@ class ExecutionControl:
 
     deadline: float | None = None
     cancellation: CancellationSignal | None = None
+    request_timeout_seconds: float | None = None
 
     def checkpoint(self, stage: str) -> None:
         """Stop at a named safe boundary; stage names contain no source or log text."""
@@ -36,6 +37,8 @@ class ExecutionControl:
     def timeout(self, configured: float) -> float:
         """Cap a socket operation without extending the execution budget."""
         self.checkpoint("before_network")
+        if self.request_timeout_seconds is not None:
+            configured = self.request_timeout_seconds
         remaining = (
             configured if self.deadline is None else min(configured, self.deadline - monotonic())
         )

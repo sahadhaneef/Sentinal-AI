@@ -2,18 +2,37 @@
 
 import json
 import threading
-from collections.abc import Iterator
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from time import monotonic
+from unittest.mock import Mock, patch
 
 import pytest
 from pydantic import ValidationError
 
+from app.agents.diagnosis.execution import control as execution_control
+from app.agents.diagnosis.execution.control import ExecutionControl, ExecutionStopped
+from app.agents.diagnosis.execution.errors import ExecutionFailure, FailureKind
+from app.agents.diagnosis.execution.worker import (
+    IsolatedDiagnosisWorker,
+    WorkItem,
+    _child_main,
+    diagnose_from_manager,
+)
+from app.agents.diagnosis.quality.contracts import QualityResult
 from app.agents.diagnosis.reasoning.config import DiagnosisSettings
-from app.agents.diagnosis.reasoning.contracts import DiagnosisResult, ReasoningContext
-from app.agents.diagnosis.reasoning.providers import OllamaProvider
+from app.agents.diagnosis.reasoning.contracts import (
+    DiagnosisRequest,
+    DiagnosisResult,
+    ReasoningContext,
+)
+from app.agents.diagnosis.reasoning.providers import OllamaProvider, ReasoningUnavailable
 from app.agents.diagnosis.reasoning.service import DiagnosisService
+from tests.diagnosis.execution.helpers import FixtureFactory
 from tests.diagnosis.reasoning.conftest import Scenario, draft
 
 
@@ -147,3 +166,128 @@ def test_default_is_disabled_and_no_model_pull(scenario: Scenario) -> None:
     )
     result = service.diagnose(scenario.request)
     assert result.status == "manual_review" and result.provider == "disabled"
+
+
+@dataclass(frozen=True)
+class SocketRecordingFactory:
+    """Record the timeout used by an actual HTTP connection in the spawned child."""
+
+    factory: FixtureFactory
+    recording: Path
+
+    @contextmanager
+    def __call__(
+        self, control: ExecutionControl, observe: Callable[[ExecutionFailure], None]
+    ) -> Iterator[Callable[[DiagnosisRequest], QualityResult]]:
+        connect = HTTPConnection.connect
+
+        def record(connection: HTTPConnection) -> None:
+            connect(connection)
+            assert connection.sock is not None
+            with self.recording.open("a", encoding="utf-8") as stream:
+                stream.write(f"{connection.sock.gettimeout()}\n")
+
+        with patch.object(HTTPConnection, "connect", record), self.factory(control, observe) as run:
+            yield run
+
+
+@pytest.mark.integration
+async def test_spawn_uses_independent_socket_timeouts(
+    scenario: Scenario, endpoint: LocalEndpoint, tmp_path: Path
+) -> None:
+    config = DiagnosisSettings(provider="ollama", model="fixture", base_url=endpoint.url)
+    recording = tmp_path / "socket-timeouts"
+    factory = SocketRecordingFactory(
+        FixtureFactory.for_scenario(scenario, tmp_path / "worker", "http", diagnosis=config),
+        recording,
+    )
+    async with IsolatedDiagnosisWorker(factory) as worker:
+        request = scenario.request
+        outcome = await diagnose_from_manager(
+            {
+                "incident_id": request.incident_id,
+                "run_id": request.run_id,
+                "repository_revision": request.repository_revision,
+                "extra": {"application_id": request.application_id},
+            },
+            worker,
+            deadline=monotonic() + 60,
+            request_timeout_seconds=0.75,
+        )
+        assert outcome.failure is None
+        for override in (None, 1.5, None):
+            kwargs = {} if override is None else {"request_timeout_seconds": override}
+            outcome = await worker.diagnose(scenario.request, deadline=monotonic() + 60, **kwargs)
+            assert outcome.failure is None
+            assert outcome.quality is not None and outcome.quality.result.status == "completed"
+    assert recording.read_text(encoding="utf-8").splitlines() == ["0.75", "30.0", "1.5", "30.0"]
+    assert len(endpoint.requests) == 4
+    assert config.timeout_seconds == 30
+
+
+@pytest.mark.parametrize("override", [0, -1, 0.01, 121, float("nan"), float("inf"), True, "30"])
+async def test_invalid_override_prevents_dispatch(scenario: Scenario, override: object) -> None:
+    async with IsolatedDiagnosisWorker(Mock()) as worker:
+        outcome = await worker.diagnose(
+            scenario.request, deadline=monotonic() + 20, request_timeout_seconds=override
+        )
+    assert outcome.failure == ExecutionFailure(kind=FailureKind.INVALID_REQUEST)
+    assert outcome.worker_pid is None
+
+
+def test_child_revalidates_timeout(scenario: Scenario, tmp_path: Path) -> None:
+    item = WorkItem(request=scenario.request, deadline=monotonic() + 20)
+    payload = item.model_dump()
+    payload["request_timeout_seconds"] = "30"
+    factory = Mock()
+    output = tmp_path / "child.json"
+    _child_main(json.dumps(payload), factory, Mock(), str(output))
+    factory.assert_not_called()
+    assert json.loads(output.read_text(encoding="utf-8"))["failure"]["kind"] == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "cancelled", "expected"),
+    [
+        (9.5, 9.9, False, FailureKind.PROVIDER_TIMEOUT),
+        (9.5, 10, False, "STAGE_TIMEOUT"),
+        (9.5, 10, True, "CANCELLED"),
+        (10, 10, False, "STAGE_TIMEOUT"),
+    ],
+)
+def test_socket_cap_and_timeout_attribution(
+    start: float,
+    end: float,
+    cancelled: bool,
+    expected: FailureKind | str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = Mock(return_value=start)
+    monkeypatch.setattr(execution_control, "monotonic", clock)
+    signal = Mock()
+    signal.is_set.return_value = False
+    provider = OllamaProvider(
+        DiagnosisSettings(provider="ollama", model="fixture"),
+        ExecutionControl(deadline=10, cancellation=signal, request_timeout_seconds=2),
+    )
+
+    def time_out(request: object, *, timeout: float) -> None:
+        assert timeout == 0.5
+        clock.return_value = end
+        signal.is_set.return_value = cancelled
+        raise TimeoutError
+
+    transport = Mock(side_effect=time_out)
+    monkeypatch.setattr(provider.opener, "open", transport)
+    context = Mock(spec=ReasoningContext)
+    context.model_dump_json.return_value = "{}"
+    if expected == FailureKind.PROVIDER_TIMEOUT:
+        with pytest.raises(ReasoningUnavailable) as error:
+            provider.reason(context)
+        assert error.value.kind == FailureKind.PROVIDER_TIMEOUT
+        assert ExecutionFailure(kind=error.value.kind).retry_eligible
+    else:
+        with pytest.raises(ExecutionStopped) as error:
+            provider.reason(context)
+        assert error.value.code == expected
+    assert transport.call_count == int(start < 10)

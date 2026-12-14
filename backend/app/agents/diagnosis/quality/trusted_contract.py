@@ -204,7 +204,11 @@ class SupervisedInvocation:
             raise ValueError("Diagnosis invocation is no longer active")
 
     async def run(
-        self, worker: IsolatedDiagnosisWorker, *, deadline: float
+        self,
+        worker: IsolatedDiagnosisWorker,
+        *,
+        deadline: float,
+        request_timeout_seconds: float | None = None,
     ) -> tuple[InvocationContext, WorkerOutcome]:
         """Run one attempt and return its local binding for Manager acceptance."""
         if self._used:
@@ -221,7 +225,9 @@ class SupervisedInvocation:
             application_id=context.application_id,
             repository_revision=context.repository_revision,
         )
-        outcome = await worker.diagnose(request, deadline=deadline)
+        outcome = await worker.diagnose(
+            request, deadline=deadline, request_timeout_seconds=request_timeout_seconds
+        )
         self._check(context, deadline)
         if outcome.quality is not None:
             if (

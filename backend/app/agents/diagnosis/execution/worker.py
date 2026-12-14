@@ -11,10 +11,14 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import Protocol
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError, model_validator
 
 from app.agents.diagnosis.quality.contracts import QualityResult
 from app.agents.diagnosis.quality.manager_adapter import from_manager, validate_result
+from app.agents.diagnosis.reasoning.config import (
+    MAX_PROVIDER_TIMEOUT_SECONDS,
+    MIN_PROVIDER_TIMEOUT_SECONDS,
+)
 from app.agents.diagnosis.reasoning.contracts import DiagnosisRequest
 from app.schemas.common import WireModel
 
@@ -34,8 +38,17 @@ class WorkerFactory(Protocol):
 
 
 class WorkItem(WireModel):
+    """Validated internal payload for one spawn invocation."""
+
     request: DiagnosisRequest
     deadline: float = Field(gt=0, allow_inf_nan=False)
+    request_timeout_seconds: float | None = Field(
+        default=None,
+        strict=True,
+        ge=MIN_PROVIDER_TIMEOUT_SECONDS,
+        le=MAX_PROVIDER_TIMEOUT_SECONDS,
+        allow_inf_nan=False,
+    )
 
 
 class WorkerOutcome(WireModel):
@@ -64,11 +77,15 @@ def _child_main(
     payload: str, factory: WorkerFactory, signal: CancellationSignal, output: str
 ) -> None:
     """Top-level spawn target; all models, repositories and connections initialize here."""
+    try:
+        item = WorkItem.model_validate_json(payload)
+    except ValidationError:
+        Path(output).write_text(failed(FailureKind.INVALID_REQUEST).model_dump_json(), "utf-8")
+        return
     outcome = failed(FailureKind.STARTUP)
     initialized = False
     try:
-        item = WorkItem.model_validate_json(payload)
-        control = ExecutionControl(item.deadline, signal)
+        control = ExecutionControl(item.deadline, signal, item.request_timeout_seconds)
         control.checkpoint("before_initialization")
         observations: list[ExecutionFailure] = []
         with factory(control, observations.append) as diagnose:
@@ -140,8 +157,14 @@ class IsolatedDiagnosisWorker:
         if calls:
             await asyncio.gather(*calls, return_exceptions=True)
 
-    async def diagnose(self, request: DiagnosisRequest, *, deadline: float) -> WorkerOutcome:
-        """Honor Manager's absolute monotonic deadline; never schedule an automatic retry."""
+    async def diagnose(
+        self,
+        request: DiagnosisRequest,
+        *,
+        deadline: float,
+        request_timeout_seconds: float | None = None,
+    ) -> WorkerOutcome:
+        """Run one attempt with an independent stage deadline and optional socket timeout."""
         loop = asyncio.get_running_loop()
         if self._loop is not None and self._loop is not loop:
             raise RuntimeError("Use one worker controller per event loop")
@@ -151,7 +174,11 @@ class IsolatedDiagnosisWorker:
         if len(self._calls) >= self.max_pending:
             return failed(FailureKind.BUSY)
         try:
-            item = WorkItem(request=request.model_dump(), deadline=deadline)
+            item = WorkItem(
+                request=request.model_dump(),
+                deadline=deadline,
+                request_timeout_seconds=request_timeout_seconds,
+            )
             # 120 seconds is a cap, not a fresh retry budget. Manager supplies the same deadline.
             item.deadline = min(item.deadline, monotonic() + STAGE_TIMEOUT_SECONDS)
         except (ValueError, TypeError, AttributeError):
@@ -285,10 +312,13 @@ async def diagnose_from_manager(
     worker: IsolatedDiagnosisWorker,
     *,
     deadline: float,
+    request_timeout_seconds: float | None = None,
 ) -> WorkerOutcome:
     """Unregistered internal boundary preserving the D4A input shape and full metadata."""
     try:
         request = from_manager(value)
     except (ValueError, TypeError):
         return failed(FailureKind.INVALID_REQUEST)
-    return await worker.diagnose(request, deadline=deadline)
+    return await worker.diagnose(
+        request, deadline=deadline, request_timeout_seconds=request_timeout_seconds
+    )
