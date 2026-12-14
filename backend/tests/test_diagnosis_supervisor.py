@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.registry import AgentType, get_registry
 from app.core.errors import ConflictError
@@ -22,6 +22,7 @@ from app.db.models import (
     IncidentRun,
     RegisteredRevision,
     SourceManifestEntry,
+    WorkflowJob,
 )
 from app.diagnosis.contracts import (
     ArtifactMetadataRequest,
@@ -369,7 +370,7 @@ async def test_supervisor_propagates_configured_request_timeout_through_register
     assert received == [17.5]
 
 
-async def test_configured_request_timeout_expires_without_accepting_late_result(
+async def test_provider_timeout_is_retry_eligible_while_stage_budget_remains(
     db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
@@ -378,17 +379,92 @@ async def test_configured_request_timeout_expires_without_accepting_late_result(
         lambda: type("Settings", (), {"diagnosis_stage_timeout_seconds": 5, "diagnosis_llm_timeout_seconds": 0.01})(),
     )
 
-    class SlowWorker(_Worker):
+    class ProviderTimeoutWorker(_Worker):
         async def diagnose(self, admission, readers, context, *, request_timeout_seconds=None):
-            await asyncio.sleep(0.1)
+            if self.calls == 0:
+                self.calls += 1
+                raise TimeoutError("provider socket timeout")
             return await super().diagnose(admission, readers, context, request_timeout_seconds=request_timeout_seconds)
 
+    worker = ProviderTimeoutWorker()
     result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
-        incident_id=incident.id, worker=RegisteredDiagnosisAgent(SlowWorker())
+        incident_id=incident.id, worker=worker
     )
-    assert result["status"] == "timed_out"
-    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident.id)) is None
+    assert result["status"] == "awaiting_diagnosis_review"
+    assert worker.calls == 2
+    invocations = (
+        await db_session.scalars(
+            select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == incident.active_run_id)
+        )
+    ).all()
+    assert {item.status for item in invocations} == {"failed", "accepted"}
+    assert {item.attempt_number for item in invocations} == {1, 2}
 
+
+async def test_revision_revoked_during_worker_execution_cannot_be_accepted(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    incident, revision_id, _, blob_store = await _registered_incident(db_session, tmp_path)
+    incident_id = incident.id
+    run_id = incident.active_run_id
+
+    class RevokingWorker(_Worker):
+        async def diagnose(self, admission, readers, context, *, request_timeout_seconds=None):
+            result = await super().diagnose(
+                admission, readers, context, request_timeout_seconds=request_timeout_seconds
+            )
+            factory = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+            async with factory() as revocation_session:
+                revision = await revocation_session.get(RegisteredRevision, revision_id)
+                revision.status = "revoked"
+                await revocation_session.commit()
+            return result
+
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident_id, worker=RevokingWorker()
+    )
+    assert result["status"] != "awaiting_diagnosis_review"
+    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident_id)) is None
+    invocation = await db_session.scalar(
+        select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == run_id)
+    )
+    run = await db_session.get(IncidentRun, run_id)
+    assert invocation.status == "failed"
+    assert invocation.failure_kind == DiagnosisFailureKind.REVISION.value
+    assert run.state == "manual_review"
+
+
+async def test_worker_currentness_requires_matching_unexpired_lease_generation(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    incident_id = incident.id
+    supervisor = DiagnosisSupervisor(db_session, blob_store)
+    admission = await supervisor.admit_invocation(incident_id=incident_id, worker_kind="test_trusted_worker")
+    job = WorkflowJob(
+        id="job_fenced_test",
+        incident_id=incident_id,
+        run_id=admission.run_id,
+        status="claimed",
+        worker_id="worker-a",
+        lease_expires_at=datetime.now(UTC) + timedelta(minutes=1),
+        lease_generation=4,
+    )
+    db_session.add(job)
+    await db_session.commit()
+
+    assert not await supervisor.is_invocation_current(admission, lease_owner="worker-a", job_id=job.id)
+    assert not await supervisor.is_invocation_current(
+        admission, lease_owner="worker-a", job_id=job.id, lease_generation=3
+    )
+    assert await supervisor.is_invocation_current(
+        admission, lease_owner="worker-a", job_id=job.id, lease_generation=4
+    )
+    job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    await db_session.commit()
+    assert not await supervisor.is_invocation_current(
+        admission, lease_owner="worker-a", job_id=job.id, lease_generation=4
+    )
 
 async def test_deadline_expiry_during_reader_preparation_is_timed_out(
     db_session: AsyncSession,

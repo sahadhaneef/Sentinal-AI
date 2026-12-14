@@ -329,7 +329,7 @@ class DiagnosisSupervisor:
             return False
 
         if job_id is not None:
-            if lease_owner is None:
+            if lease_owner is None or lease_generation is None:
                 return False
             job = await self.session.scalar(select(WorkflowJob).where(WorkflowJob.id == job_id))
             if (
@@ -339,7 +339,7 @@ class DiagnosisSupervisor:
                 or job.worker_id != lease_owner
                 or job.lease_expires_at is None
                 or _ensure_aware_utc(job.lease_expires_at) <= now
-                or (lease_generation is not None and job.lease_generation != lease_generation)
+                or job.lease_generation != lease_generation
             ):
                 return False
 
@@ -589,8 +589,8 @@ class DiagnosisSupervisor:
 
             # 2. Lease fence check if dispatched by WorkflowDispatcher
             if job_id is not None:
-                if lease_owner is None:
-                    raise ConflictError("WorkflowJob lease_owner is required when job_id is supplied.")
+                if lease_owner is None or lease_generation is None:
+                    raise ConflictError("WorkflowJob lease_owner and lease_generation are required when job_id is supplied.")
                 job_conditions = [
                     WorkflowJob.id == job_id,
                     WorkflowJob.cancel_requested.is_(False),
@@ -598,8 +598,7 @@ class DiagnosisSupervisor:
                     WorkflowJob.worker_id == lease_owner,
                     WorkflowJob.lease_expires_at.is_not(None),
                 ]
-                if lease_generation is not None:
-                    job_conditions.append(WorkflowJob.lease_generation == lease_generation)
+                job_conditions.append(WorkflowJob.lease_generation == lease_generation)
                 job_cas = await self.session.execute(update(WorkflowJob).where(*job_conditions).values(updated_at=now))
                 if job_cas.rowcount != 1:
                     raise ConflictError("WorkflowJob lease lost or cancelled before Diagnosis acceptance.")
@@ -610,6 +609,24 @@ class DiagnosisSupervisor:
                     or _ensure_aware_utc(job_row.lease_expires_at) <= now
                 ):
                     raise ConflictError("WorkflowJob lease expired before Diagnosis acceptance.")
+
+            # Serialize acceptance with revision revocation. This no-op UPDATE
+            # acquires the revision row's write lock. Acceptance wins only if
+            # this transaction observes the exact registered revision active.
+            revision_cas = await self.session.execute(
+                update(RegisteredRevision)
+                .where(
+                    RegisteredRevision.id == admission.revision_id,
+                    RegisteredRevision.application_id == admission.application_id,
+                    RegisteredRevision.repository_id == admission.repository_id,
+                    RegisteredRevision.repository_revision == admission.repository_revision,
+                    RegisteredRevision.snapshot_id == admission.snapshot_id,
+                    RegisteredRevision.status == "active",
+                )
+                .values(status=RegisteredRevision.status)
+            )
+            if revision_cas.rowcount != 1:
+                raise ConflictError("Registered revision was revoked or superseded before Diagnosis acceptance.")
 
             # 3. Conditional CAS on active IncidentRun and Incident
             run_values: dict[str, Any] = {"state": target_state}
@@ -1001,7 +1018,7 @@ class DiagnosisSupervisor:
                         context,
                         request_timeout_seconds=min(llm_request_timeout, remaining),
                     ),
-                    timeout=min(llm_request_timeout, remaining),
+                    timeout=remaining,
                 )
             except asyncio.CancelledError:
                 await self.mark_invocation_failed(
@@ -1013,19 +1030,34 @@ class DiagnosisSupervisor:
                 )
                 raise
             except TimeoutError:
-                duration_ms = int((datetime.now(UTC) - started).total_seconds() * 1000)
-                await self.mark_invocation_failed(
-                    admission,
-                    status="timed_out",
-                    failure_kind=DiagnosisFailureKind.DEADLINE,
-                    error_message="Diagnosis worker exceeded stage deadline.",
-                    duration_ms=duration_ms,
-                )
-                return await self._transition_failure_state(
-                    admission,
-                    target_state="timed_out",
-                    reason="Diagnosis worker request or total stage deadline expired.",
-                )
+                if monotonic() < deadline_monotonic:
+                    outcome = TrustedDiagnosisOutcome(
+                        status="manual_review",
+                        outcome="manual_review",
+                        incident_id=admission.incident_id,
+                        run_id=admission.run_id,
+                        application_id=admission.application_id,
+                        repository_revision=admission.repository_revision,
+                        snapshot_id=admission.snapshot_id,
+                        failure_kind=DiagnosisFailureKind.PROVIDER_TIMEOUT,
+                        error_code="PROVIDER_TIMEOUT",
+                        error_message="Diagnosis provider timed out before the stage deadline.",
+                        duration_ms=int((datetime.now(UTC) - started).total_seconds() * 1000),
+                    )
+                else:
+                    duration_ms = int((datetime.now(UTC) - started).total_seconds() * 1000)
+                    await self.mark_invocation_failed(
+                        admission,
+                        status="timed_out",
+                        failure_kind=DiagnosisFailureKind.DEADLINE,
+                        error_message="Diagnosis worker exceeded stage deadline.",
+                        duration_ms=duration_ms,
+                    )
+                    return await self._transition_failure_state(
+                        admission,
+                        target_state="timed_out",
+                        reason="Diagnosis stage deadline expired during worker execution.",
+                    )
             except Exception as exc:
                 duration_ms = int((datetime.now(UTC) - started).total_seconds() * 1000)
                 await self.mark_invocation_failed(
@@ -1174,6 +1206,24 @@ class DiagnosisSupervisor:
                     admission,
                     target_state="timed_out",
                     reason="Diagnosis stage deadline expired during result acceptance.",
+                )
+            except ConflictError as exc:
+                if "Registered revision" not in str(exc):
+                    raise
+                await self.session.rollback()
+                reason = "Registered revision was revoked or superseded before Diagnosis acceptance."
+                await self.mark_invocation_failed(
+                    admission,
+                    status="failed",
+                    failure_kind=DiagnosisFailureKind.REVISION,
+                    error_code="REGISTERED_REVISION_INACTIVE",
+                    error_message=reason,
+                    duration_ms=outcome.duration_ms,
+                )
+                return await self._transition_failure_state(
+                    admission,
+                    target_state="manual_review",
+                    reason=reason,
                 )
             return {
                 "stage": "diagnosing",

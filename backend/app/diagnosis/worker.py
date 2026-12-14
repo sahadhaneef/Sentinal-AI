@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -175,7 +174,9 @@ class ExternalDiagnosisWorkerAdapter:
             context,
             **({"request_timeout_seconds": timeout} if supports_timeout else {}),
         )
-        raw = await asyncio.wait_for(request, timeout=timeout) if timeout is not None else await request
+        # Provider timeout is configuration. The supervisor owns the total
+        # invocation deadline around this complete worker call.
+        raw = await request
         elapsed_ms = max(0, int((monotonic() - started) * 1000))
         if isinstance(raw, TrustedDiagnosisOutcome):
             return raw
@@ -332,9 +333,7 @@ class RegisteredDiagnosisAgent(AgentProtocol):
                 **({"request_timeout_seconds": request_timeout_seconds} if supports_timeout else {}),
             )
             outcome = (
-                await asyncio.wait_for(request, timeout=request_timeout_seconds)
-                if request_timeout_seconds
-                else await request
+                await request
             )
             self._status = AgentStatus.ERROR if outcome.failure_kind else AgentStatus.COMPLETED
             self._last_activity = f"Completed invocation {admission.invocation_id} for {admission.incident_id}"
