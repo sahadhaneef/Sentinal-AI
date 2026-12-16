@@ -332,9 +332,7 @@ class RegisteredDiagnosisAgent(AgentProtocol):
                 context,
                 **({"request_timeout_seconds": request_timeout_seconds} if supports_timeout else {}),
             )
-            outcome = (
-                await request
-            )
+            outcome = await request
             self._status = AgentStatus.ERROR if outcome.failure_kind else AgentStatus.COMPLETED
             self._last_activity = f"Completed invocation {admission.invocation_id} for {admission.incident_id}"
             return outcome

@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.registry import AgentType, get_registry
@@ -18,7 +18,9 @@ from app.db.models import (
     Diagnosis,
     DiagnosisInvocation,
     DiagnosisProvenance,
+    DiagnosisReviewDecision,
     Incident,
+    IncidentEvent,
     IncidentRun,
     RegisteredRevision,
     SourceManifestEntry,
@@ -277,6 +279,47 @@ async def test_successful_worker_result_is_atomically_accepted_with_provenance(
         await manager.review_diagnosis(diagnosis_sha256=diagnosis.result_sha256, **review_args)
 
 
+async def test_revision_revoked_after_acceptance_blocks_diagnosis_review(
+    db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    incident, revision_id, _, blob_store = await _registered_incident(db_session, tmp_path)
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident.id,
+        worker=_Worker(),
+    )
+    diagnosis = await db_session.get(Diagnosis, result["diagnosis_id"])
+    factory = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    async with factory() as revocation_session:
+        revision = await revocation_session.get(RegisteredRevision, revision_id)
+        revision.status = "revoked"
+        await revocation_session.commit()
+
+    manager = ManagerAgent(db_session)
+    with pytest.raises(ConflictError, match="revoked before Diagnosis review"):
+        await manager.review_diagnosis(
+            incident_id=incident.id,
+            diagnosis_id=diagnosis.id,
+            run_id=diagnosis.run_id,
+            repository_revision=diagnosis.repository_revision,
+            diagnosis_sha256=diagnosis.result_sha256,
+            decision="approve",
+            actor_id="test_reviewer",
+            actor_role="reviewer",
+        )
+
+    await db_session.refresh(incident)
+    await db_session.refresh(diagnosis)
+    assert incident.status == "awaiting_diagnosis_review"
+    assert diagnosis.review_status == "pending_review"
+    assert (
+        await db_session.scalar(
+            select(DiagnosisReviewDecision).where(DiagnosisReviewDecision.diagnosis_id == diagnosis.id)
+        )
+        is None
+    )
+
+
 async def test_registry_worker_is_used_by_manager_supervised_stage(
     db_session: AsyncSession,
     tmp_path: Path,
@@ -387,9 +430,7 @@ async def test_provider_timeout_is_retry_eligible_while_stage_budget_remains(
             return await super().diagnose(admission, readers, context, request_timeout_seconds=request_timeout_seconds)
 
     worker = ProviderTimeoutWorker()
-    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
-        incident_id=incident.id, worker=worker
-    )
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(incident_id=incident.id, worker=worker)
     assert result["status"] == "awaiting_diagnosis_review"
     assert worker.calls == 2
     invocations = (
@@ -425,13 +466,11 @@ async def test_revision_revoked_during_worker_execution_cannot_be_accepted(
     )
     assert result["status"] != "awaiting_diagnosis_review"
     assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident_id)) is None
-    invocation = await db_session.scalar(
-        select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == run_id)
-    )
+    invocation = await db_session.scalar(select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == run_id))
     run = await db_session.get(IncidentRun, run_id)
     assert invocation.status == "failed"
     assert invocation.failure_kind == DiagnosisFailureKind.REVISION.value
-    assert run.state == "manual_review"
+    assert run.state == "diagnosing"
 
 
 async def test_worker_currentness_requires_matching_unexpired_lease_generation(
@@ -457,14 +496,82 @@ async def test_worker_currentness_requires_matching_unexpired_lease_generation(
     assert not await supervisor.is_invocation_current(
         admission, lease_owner="worker-a", job_id=job.id, lease_generation=3
     )
-    assert await supervisor.is_invocation_current(
-        admission, lease_owner="worker-a", job_id=job.id, lease_generation=4
-    )
+    assert await supervisor.is_invocation_current(admission, lease_owner="worker-a", job_id=job.id, lease_generation=4)
     job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
     await db_session.commit()
     assert not await supervisor.is_invocation_current(
         admission, lease_owner="worker-a", job_id=job.id, lease_generation=4
     )
+
+
+@pytest.mark.parametrize("lease_race", ["expired", "reclaimed", "missing_generation"])
+async def test_diagnosis_acceptance_fence_rejects_late_result_with_audit(
+    db_session: AsyncSession,
+    tmp_path: Path,
+    lease_race: str,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    incident_id = incident.id
+    run_id = incident.active_run_id
+    job = WorkflowJob(
+        id=f"diagnosis_acceptance_{lease_race}",
+        incident_id=incident_id,
+        run_id=run_id,
+        status="running",
+        worker_id="diagnosis-worker-a",
+        lease_expires_at=datetime.now(UTC) + timedelta(minutes=1),
+        lease_generation=3,
+    )
+    db_session.add(job)
+    await db_session.commit()
+
+    supervisor = DiagnosisSupervisor(db_session, blob_store)
+    accept = supervisor.accept_diagnosis_atomically
+    factory = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+
+    async def fenced_accept(**kwargs):
+        if lease_race in {"expired", "reclaimed"}:
+            async with factory() as leaser:
+                values = (
+                    {"lease_expires_at": datetime.now(UTC) - timedelta(seconds=1)}
+                    if lease_race == "expired"
+                    else {
+                        "worker_id": "diagnosis-worker-b",
+                        "lease_generation": 4,
+                        "lease_expires_at": datetime.now(UTC) + timedelta(minutes=1),
+                    }
+                )
+                await leaser.execute(update(WorkflowJob).where(WorkflowJob.id == job.id).values(**values))
+                await leaser.commit()
+        if lease_race == "missing_generation":
+            kwargs["lease_generation"] = None
+        return await accept(**kwargs)
+
+    supervisor.accept_diagnosis_atomically = fenced_accept
+    result = await supervisor.execute_diagnosis(
+        incident_id=incident_id,
+        worker=_Worker(),
+        lease_owner="diagnosis-worker-a",
+        job_id=job.id,
+        lease_generation=3,
+    )
+
+    assert result["status"] == "rejected"
+    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident_id)) is None
+    invocation = await db_session.scalar(select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == run_id))
+    run = await db_session.get(IncidentRun, run_id)
+    refreshed_incident = await db_session.get(Incident, incident_id)
+    event = await db_session.scalar(
+        select(IncidentEvent).where(
+            IncidentEvent.incident_id == incident_id,
+            IncidentEvent.event_type == "diagnosis_result_rejected",
+        )
+    )
+    assert invocation.status == "failed"
+    assert run.state == "diagnosing"
+    assert refreshed_incident.status == "diagnosing"
+    assert event is not None and "lease_generation" in event.payload_json
+
 
 async def test_deadline_expiry_during_reader_preparation_is_timed_out(
     db_session: AsyncSession,

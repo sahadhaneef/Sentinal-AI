@@ -590,7 +590,9 @@ class DiagnosisSupervisor:
             # 2. Lease fence check if dispatched by WorkflowDispatcher
             if job_id is not None:
                 if lease_owner is None or lease_generation is None:
-                    raise ConflictError("WorkflowJob lease_owner and lease_generation are required when job_id is supplied.")
+                    raise ConflictError(
+                        "WorkflowJob lease_owner and lease_generation are required when job_id is supplied."
+                    )
                 job_conditions = [
                     WorkflowJob.id == job_id,
                     WorkflowJob.cancel_requested.is_(False),
@@ -602,12 +604,10 @@ class DiagnosisSupervisor:
                 job_cas = await self.session.execute(update(WorkflowJob).where(*job_conditions).values(updated_at=now))
                 if job_cas.rowcount != 1:
                     raise ConflictError("WorkflowJob lease lost or cancelled before Diagnosis acceptance.")
-                job_row = await self.session.scalar(select(WorkflowJob).where(WorkflowJob.id == job_id))
-                if (
-                    job_row is None
-                    or job_row.lease_expires_at is None
-                    or _ensure_aware_utc(job_row.lease_expires_at) <= now
-                ):
+                lease_expires_at = await self.session.scalar(
+                    select(WorkflowJob.lease_expires_at).where(WorkflowJob.id == job_id)
+                )
+                if lease_expires_at is None or _ensure_aware_utc(lease_expires_at) <= now:
                     raise ConflictError("WorkflowJob lease expired before Diagnosis acceptance.")
 
             # Serialize acceptance with revision revocation. This no-op UPDATE
@@ -1208,23 +1208,51 @@ class DiagnosisSupervisor:
                     reason="Diagnosis stage deadline expired during result acceptance.",
                 )
             except ConflictError as exc:
-                if "Registered revision" not in str(exc):
-                    raise
                 await self.session.rollback()
-                reason = "Registered revision was revoked or superseded before Diagnosis acceptance."
+                reason = str(exc)
+                failure_kind = (
+                    DiagnosisFailureKind.REVISION if "Registered revision" in reason else DiagnosisFailureKind.CONFLICT
+                )
                 await self.mark_invocation_failed(
                     admission,
                     status="failed",
-                    failure_kind=DiagnosisFailureKind.REVISION,
-                    error_code="REGISTERED_REVISION_INACTIVE",
+                    failure_kind=failure_kind,
+                    error_code=(
+                        "REGISTERED_REVISION_INACTIVE"
+                        if failure_kind == DiagnosisFailureKind.REVISION
+                        else "ACCEPTANCE_FENCE_REJECTED"
+                    ),
                     error_message=reason,
                     duration_ms=outcome.duration_ms,
                 )
-                return await self._transition_failure_state(
-                    admission,
-                    target_state="manual_review",
-                    reason=reason,
+                self.session.add(
+                    IncidentEvent(
+                        incident_id=admission.incident_id,
+                        run_id=admission.run_id,
+                        event_type="diagnosis_result_rejected",
+                        actor_type="system",
+                        actor_id="manager",
+                        payload_json=json.dumps(
+                            {
+                                "invocation_id": admission.invocation_id,
+                                "execution_id": admission.execution_id,
+                                "attempt_number": admission.attempt_number,
+                                "job_id": job_id,
+                                "lease_owner": lease_owner,
+                                "lease_generation": lease_generation,
+                                "failure_kind": failure_kind.value,
+                                "reason": reason,
+                            }
+                        ),
+                    )
                 )
+                await self.session.commit()
+                return {
+                    "stage": "diagnosing",
+                    "status": "rejected",
+                    "reason": reason,
+                    "invocation_id": admission.invocation_id,
+                }
             return {
                 "stage": "diagnosing",
                 "status": "awaiting_diagnosis_review" if diag.status == "completed" else "manual_review",

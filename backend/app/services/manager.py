@@ -451,6 +451,24 @@ class ManagerAgent:
             raise ConflictError("A final human decision already exists for this diagnosis.")
         if run.state != "awaiting_diagnosis_review" or diagnosis.status != "completed":
             raise ConflictError("Only a completed diagnosis awaiting review can be decided.")
+        if incident.revision_id is not None or incident.snapshot_id is not None:
+            revision = await self._verify_active_registered_revision(
+                incident, base_revision=incident.repository_revision
+            )
+            if revision is None:
+                await self.session.rollback()
+                raise ConflictError("Registered revision was revoked before Diagnosis review.")
+            # Serialize review against revision revocation on the same row used
+            # by Diagnosis acceptance. Whichever transaction updates it first
+            # determines the ordering; Repair also rechecks before dispatch.
+            revision_cas = await self.session.execute(
+                update(RegisteredRevision)
+                .where(RegisteredRevision.id == revision.id, RegisteredRevision.status == "active")
+                .values(status=RegisteredRevision.status)
+            )
+            if revision_cas.rowcount != 1:
+                await self.session.rollback()
+                raise ConflictError("Registered revision was revoked before Diagnosis review.")
         is_final = decision in {"approve", "reject"}
         target_state = {
             "approve": "diagnosis_approved",

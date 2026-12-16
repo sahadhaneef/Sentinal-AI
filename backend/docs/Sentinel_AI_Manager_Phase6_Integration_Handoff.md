@@ -562,3 +562,46 @@ statement, not a verified external enforcement claim.
   unverified. Concurrency tests use SQLite; other database engines have not
   been verified. SENTINEL AI remains a controlled working prototype and this
   documentation does not authorize joint integration or publication.
+
+## Final worker bridge contract and verification (2026-12-16)
+
+### Manager-side contract
+
+The Manager supervisor owns invocation admission, the absolute stage deadline, retry eligibility, cancellation/supersession state, lease fencing and final acceptance. The configured worker adapter must be callable through `RegisteredDiagnosisAgent.diagnose(admission, readers, context, request_timeout_seconds=...)`. It must propagate Manager cancellation and return a typed trusted outcome. Manager validates response scope and evidence against the admitted revision and persists the accepted Diagnosis, provenance, execution, lifecycle state and event transactionally.
+
+The original stage deadline is established once at admission and remains unchanged across retries. Manager bounds the outer worker await by the remaining stage time. At most one retry is allowed for an explicitly classified transient provider/network/timeout failure while stage time remains. Cancellation, superseded invocation, invalid/permanent failure and total-stage expiry are not retryable. A provider socket timeout is a separate cap, not the complete HTTP request duration: a provider/client may spend time outside socket reads, and cancelling Manager's coroutine does not prove that remote inference stopped.
+
+### Diagnosis-side published call
+
+The published Diagnosis worker call is:
+
+```python
+await worker.diagnose(
+    request,
+    deadline=original_stage_deadline,
+    request_timeout_seconds=30.0,
+)
+```
+
+The bridge must map the Manager admission and trusted context into the typed Diagnosis request, map the absolute deadline without resetting it on retry, and pass the provider timeout separately. The timeout value configures a provider socket/request cap only to the extent the actual provider client honors it; it is not a strict wall-clock bound for the whole HTTP request. The configured adapter/isolated worker bridge remains external and has not been executed in this verification.
+
+### Acceptance, revocation and audit ordering
+
+Diagnosis acceptance and registered-revision revocation serialize through a conditional update of the same `RegisteredRevision` row inside their transactions. The transaction that obtains and commits the active row first defines the order. If revocation commits first, acceptance fails closed. If acceptance commits first, the Diagnosis result and its provenance/audit state are committed together; subsequent review checks and locks the revision row, and Repair rechecks registration before dispatch. A later revocation therefore blocks workflow progression. Lease acceptance similarly requires the current owner, exact generation, active uncancelled job and unexpired lease at the acceptance boundary. Rejected results retain invocation failure state and an incident audit event while leaving the active workflow state unchanged.
+
+The deterministic tests use independent SQLAlchemy sessions and a file-backed SQLite database. They cover stale/missing generation, lease expiry and reclamation, revision revocation during worker execution, revocation after acceptance before review, and rejection without workflow advancement. SQLite does not establish locking behavior on other supported database engines.
+
+### Final verification snapshot
+
+- Exact candidate `0319cdc32e7902fa0c0b248a827b53b50879c7c7`, detached worktree, Windows Python 3.12: full backend suite **155 passed** before the follow-up.
+- Focused supervisor and dispatcher/concurrency suites: **52 passed**; migration regression: **4 passed**.
+- Ruff lint passed. The candidate's changed Python files required formatting; those files were formatted in the follow-up and rechecked after its changes.
+- Alembic migration regression and disposable schema checks are recorded in the final status document.
+- Linux verification was unavailable: WSL is not installed on this host.
+- The integrated worker bridge, provider behavior and Live Code RAG remain unverified. No production database engine beyond SQLite was exercised.
+
+### Final post-correction results (2026-12-16)
+
+The exact candidate on a detached Windows Python 3.12 worktree passed **155 tests** before follow-up. The shared worktree, including the follow-up and the pre-existing local Manager/concurrency edits, passed **159 tests**; focused supervisor/dispatcher/concurrency passed **56 tests**; migration regressions passed **4 tests**. Ruff lint, changed-Python formatting (**5 files already formatted**) and `git diff --check` passed. Disposable SQLite Alembic upgrade reached `a7c3e91f4b02`, and `alembic check` reported no new operations.
+
+Independent-session race coverage exercises two concurrent acceptance attempts; revision revocation before acceptance; revocation after acceptance but before human review; missing or outdated lease generation; expiry and reclamation at the authoritative Diagnosis acceptance boundary; and late-result rejection with audit evidence and unchanged active run state. These tests use SQLite. No Linux environment was available because WSL is not installed. The published Diagnosis worker bridge/provider behavior and production database locking are unverified.

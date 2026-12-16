@@ -130,7 +130,19 @@ def test_direct_phase6_upgrade_adds_safe_lease_and_legacy_candidate_bindings(tmp
                 message, source_log, status, current_stage, repository_revision,
                 detected_at, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
-            ("inc_migration", "app_migration", "evt_1", "fp_1", "medium", "ValueError", "error", "log", "diagnosing", "diagnosing", "abc123"),
+            (
+                "inc_migration",
+                "app_migration",
+                "evt_1",
+                "fp_1",
+                "medium",
+                "ValueError",
+                "error",
+                "log",
+                "diagnosing",
+                "diagnosing",
+                "abc123",
+            ),
         )
         connection.execute(
             """INSERT INTO workflow_jobs (
@@ -144,7 +156,18 @@ def test_direct_phase6_upgrade_adds_safe_lease_and_legacy_candidate_bindings(tmp
                 id, incident_id, run_id, version, base_revision, patch_hash,
                 diff_content, changed_files_json, rationale, status, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
-            ("cand_migration", "inc_migration", "run_legacy", 1, "abc123", "hash_1", "diff", "[]", "legacy", "proposed"),
+            (
+                "cand_migration",
+                "inc_migration",
+                "run_legacy",
+                1,
+                "abc123",
+                "hash_1",
+                "diff",
+                "[]",
+                "legacy",
+                "proposed",
+            ),
         )
         connection.commit()
     upgraded = _upgrade(database, "a7c3e91f4b02")
@@ -153,9 +176,7 @@ def test_direct_phase6_upgrade_adds_safe_lease_and_legacy_candidate_bindings(tmp
     with sqlite3.connect(database) as connection:
         connection.execute("PRAGMA foreign_keys=ON")
         job_columns = {row[1]: row for row in connection.execute("PRAGMA table_info(workflow_jobs)")}
-        candidate_columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(patch_candidates)")
-        }
+        candidate_columns = {row[1] for row in connection.execute("PRAGMA table_info(patch_candidates)")}
         assert job_columns["lease_generation"][3] == 1
         assert job_columns["lease_generation"][4] == "'0'"
         assert {"revision_id", "snapshot_id"} <= candidate_columns
@@ -165,9 +186,9 @@ def test_direct_phase6_upgrade_adds_safe_lease_and_legacy_candidate_bindings(tmp
         assert connection.execute(
             "SELECT revision_id, snapshot_id FROM patch_candidates WHERE id = 'cand_migration'"
         ).fetchone() == (None, None)
-        assert connection.execute(
-            "SELECT status FROM patch_candidates WHERE id = 'cand_migration'"
-        ).fetchone() == ("proposed",)
+        assert connection.execute("SELECT status FROM patch_candidates WHERE id = 'cand_migration'").fetchone() == (
+            "proposed",
+        )
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("a7c3e91f4b02",)
