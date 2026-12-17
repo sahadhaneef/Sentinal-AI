@@ -313,6 +313,14 @@ class PatchApplicationService:
         # 2. Record application attempt in DB
         attempt = ApplicationAttempt(
             candidate_id=candidate.id,
+            testing_run_id=candidate.testing_run_id,
+            workflow_run_id=candidate.run_id,
+            repository_id=candidate.repository_id,
+            repository_trust_generation=candidate.repository_trust_generation,
+            revision_id=candidate.revision_id,
+            snapshot_id=candidate.snapshot_id,
+            revision_validation_id=candidate.revision_validation_id,
+            revision_validation_epoch=candidate.revision_validation_epoch,
             snapshot_ref=str(snapshot_dir),
             before_revision=candidate.base_revision,
             status="applying",

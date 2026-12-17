@@ -19,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, sessionmaker
 
-from ..core.errors import ConflictError, NotFoundError, ValidationError
+from ..core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from ..db.models import (
     Application,
     Artifact,
@@ -147,9 +147,37 @@ def _validate_invocation_active_for_scope(
         raise ValueError("Invocation scope mismatch.")
     if not inv.is_current or inv.cancel_requested or inv.status not in _ACTIVE_INVOCATION_STATUSES:
         raise ValueError("Diagnosis invocation is cancelled or no longer active.")
+    if (
+        inv.repository_trust_generation is None
+        or inv.revision_validation_id is None
+        or inv.revision_validation_epoch is None
+    ):
+        raise ValueError("Diagnosis invocation has no complete Manager trust context.")
     if datetime.now(UTC) >= _ensure_aware_utc(inv.deadline_at):
         raise ValueError("Diagnosis invocation deadline has expired.")
     return inv
+
+
+def _validate_current_trust_pair(
+    inv: DiagnosisInvocation, reg: RegisteredRevision | None, repo: Repository | None
+) -> None:
+    if (
+        reg is None
+        or repo is None
+        or repo.trust_status != "active"
+        or repo.trust_generation is None
+        or reg.status != "active"
+        or reg.active_validation_id is None
+        or reg.validation_epoch is None
+        or reg.validation_trust_generation != repo.trust_generation
+        or inv.repository_id != repo.id
+        or inv.repository_trust_generation != repo.trust_generation
+        or inv.revision_id != reg.id
+        or inv.snapshot_id != reg.snapshot_id
+        or inv.revision_validation_id != reg.active_validation_id
+        or inv.revision_validation_epoch != reg.validation_epoch
+    ):
+        raise ValueError("Repository trust or revision/snapshot validation changed during Diagnosis.")
 
 
 def _validate_source_file_entry_and_read(
@@ -374,9 +402,10 @@ class SyncDatabaseDiagnosisReaders:
                     Repository.id == req.repository_id,
                     Repository.application_id == req.application_id,
                     Repository.status == "active",
+                    Repository.trust_status == "active",
                 )
             )
-            if repo is None:
+            if repo is None or repo.trust_generation is None:
                 raise ValueError("Active repository registration not found.")
             reg = session.scalar(
                 select(RegisteredRevision).where(
@@ -384,6 +413,8 @@ class SyncDatabaseDiagnosisReaders:
                     RegisteredRevision.application_id == req.application_id,
                     RegisteredRevision.repository_id == req.repository_id,
                     RegisteredRevision.status == "active",
+                    RegisteredRevision.active_validation_id.is_not(None),
+                    RegisteredRevision.validation_trust_generation == repo.trust_generation,
                 )
             )
             if reg is None:
@@ -395,13 +426,19 @@ class SyncDatabaseDiagnosisReaders:
         req = ManifestReadRequest.model_validate(request.model_dump())
         with self._session_factory() as session:
             reg = session.scalar(
-                select(RegisteredRevision).where(
+                select(RegisteredRevision)
+                .join(Repository, Repository.id == RegisteredRevision.repository_id)
+                .where(
                     RegisteredRevision.id == req.revision_id,
                     RegisteredRevision.application_id == req.application_id,
                     RegisteredRevision.repository_id == req.repository_id,
                     RegisteredRevision.repository_revision == req.repository_revision,
                     RegisteredRevision.snapshot_id == req.snapshot_id,
                     RegisteredRevision.status == "active",
+                    RegisteredRevision.active_validation_id.is_not(None),
+                    Repository.trust_status == "active",
+                    Repository.trust_generation.is_not(None),
+                    RegisteredRevision.validation_trust_generation == Repository.trust_generation,
                 )
             )
             if reg is None:
@@ -434,6 +471,8 @@ class SyncDatabaseDiagnosisReaders:
                     RegisteredRevision.status == "active",
                 )
             )
+            repo = session.get(Repository, req.repository_id)
+            _validate_current_trust_pair(inv, reg, repo)
             if reg is None:
                 raise ValueError("Registered revision is missing or revoked.")
             entry = session.scalar(
@@ -464,6 +503,14 @@ class SyncDatabaseDiagnosisReaders:
                 revision_id=req.revision_id,
                 snapshot_id=req.snapshot_id,
             )
+            reg = session.scalar(
+                select(RegisteredRevision).where(
+                    RegisteredRevision.id == req.revision_id,
+                    RegisteredRevision.snapshot_id == req.snapshot_id,
+                )
+            )
+            repo = session.get(Repository, req.repository_id)
+            _validate_current_trust_pair(inv, reg, repo)
             binding = session.scalar(
                 select(ScopedArtifactBinding).where(
                     ScopedArtifactBinding.artifact_id == req.artifact_id,
@@ -492,6 +539,14 @@ class SyncDatabaseDiagnosisReaders:
                 revision_id=req.revision_id,
                 snapshot_id=req.snapshot_id,
             )
+            reg = session.scalar(
+                select(RegisteredRevision).where(
+                    RegisteredRevision.id == req.revision_id,
+                    RegisteredRevision.snapshot_id == req.snapshot_id,
+                )
+            )
+            repo = session.get(Repository, req.repository_id)
+            _validate_current_trust_pair(inv, reg, repo)
             binding = session.scalar(
                 select(ScopedArtifactBinding).where(
                     ScopedArtifactBinding.artifact_id == req.artifact_id,
@@ -522,9 +577,18 @@ class ManagerDiagnosisStore:
         self,
         session: AsyncSession,
         blob_store: ContentAddressedBlobStore | None = None,
+        *,
+        _manager_capability: object | None = None,
     ) -> None:
         self.session = session
         self.blob_store = blob_store or ContentAddressedBlobStore()
+        self._manager_capability = _manager_capability
+
+    def _require_manager_authority(self) -> None:
+        from ..services.trust import _has_manager_trust_capability
+
+        if not _has_manager_trust_capability(self._manager_capability):
+            raise ForbiddenError("Repository trust lifecycle mutations are restricted to Manager-controlled paths.")
 
     async def register_repository(
         self,
@@ -532,35 +596,22 @@ class ManagerDiagnosisStore:
         application_id: str,
         slug: str,
         repository_id: str | None = None,
+        actor_id: str = "manager",
     ) -> Repository:
-        app = await self.session.scalar(select(Application).where(Application.id == application_id))
-        if app is None:
-            raise NotFoundError("Application")
-        clean_slug = slug.strip()
-        if not clean_slug:
-            raise ValidationError("Repository slug must be non-empty.")
+        from ..services.trust import RepositoryTrustService
 
-        existing = await self.session.scalar(
-            select(Repository).where(
-                Repository.application_id == application_id,
-                Repository.slug == clean_slug,
-            )
-        )
-        if existing is not None:
-            if repository_id and existing.id != repository_id:
-                raise ConflictError("Repository slug is already registered under a different ID.")
-            return existing
+        self._require_manager_authority()
 
-        repo = Repository(
-            id=repository_id or f"repo_{uuid.uuid4().hex[:10]}",
+        return await RepositoryTrustService(
+            self.session,
+            self.blob_store,
+            _manager_capability=self._manager_capability,
+        ).register_repository(
             application_id=application_id,
-            slug=clean_slug,
-            status="active",
+            slug=slug,
+            repository_id=repository_id,
+            actor_id=actor_id,
         )
-        self.session.add(repo)
-        await self.session.commit()
-        await self.session.refresh(repo)
-        return repo
 
     async def register_immutable_revision(
         self,
@@ -573,6 +624,7 @@ class ManagerDiagnosisStore:
         snapshot_id: str | None = None,
     ) -> RegisteredRevisionDTO:
         """Persist an immutable revision, source blobs, and strict sentinel.source-manifest.v1."""
+        self._require_manager_authority()
         app = await self.session.scalar(select(Application).where(Application.id == application_id))
         if app is None:
             raise NotFoundError("Application")
@@ -581,10 +633,25 @@ class ManagerDiagnosisStore:
                 Repository.id == repository_id,
                 Repository.application_id == application_id,
                 Repository.status == "active",
+                Repository.trust_status == "active",
             )
         )
-        if repo is None:
+        if repo is None or repo.trust_generation is None:
             raise NotFoundError("Repository")
+        from sqlalchemy import update
+
+        repo_guard = await self.session.execute(
+            update(Repository)
+            .where(
+                Repository.id == repository_id,
+                Repository.trust_status == "active",
+                Repository.trust_generation == repo.trust_generation,
+            )
+            .values(updated_at=Repository.updated_at)
+        )
+        if repo_guard.rowcount != 1:
+            await self.session.rollback()
+            raise ConflictError("Repository trust changed during revision registration.")
 
         rev_str = _assert_immutable_revision_str(repository_revision)
         rev_id = revision_id or f"rev_{uuid.uuid4().hex[:12]}"
@@ -691,6 +758,7 @@ class ManagerDiagnosisStore:
         self.session.add(manifest_artifact)
         await self.session.flush()
 
+        validation_id = f"val_{uuid.uuid4().hex[:16]}"
         reg = RegisteredRevision(
             id=rev_id,
             application_id=application_id,
@@ -701,12 +769,31 @@ class ManagerDiagnosisStore:
             manifest_sha256=manifest_digest,
             manifest_size_bytes=manifest_size,
             status="active",
+            validation_epoch=1,
+            active_validation_id=validation_id,
+            validation_trust_generation=repo.trust_generation,
         )
         self.session.add(reg)
         await self.session.flush()
 
         for entry in entry_rows:
             self.session.add(entry)
+        from ..db.models import RevisionValidationEvent
+
+        self.session.add(
+            RevisionValidationEvent(
+                id=f"rve_{uuid.uuid4().hex[:12]}",
+                revision_id=rev_id,
+                snapshot_id=snap_id,
+                validation_epoch=1,
+                validation_id=validation_id,
+                repository_trust_generation=repo.trust_generation,
+                event_type="validated",
+                actor_id="manager",
+                reason="Revision and snapshot registered with integrity-checked manifest.",
+                manifest_sha256=manifest_digest,
+            )
+        )
         await self.session.commit()
 
         return RegisteredRevisionDTO(
@@ -797,9 +884,10 @@ class ManagerDiagnosisStore:
                 Repository.id == req.repository_id,
                 Repository.application_id == req.application_id,
                 Repository.status == "active",
+                Repository.trust_status == "active",
             )
         )
-        if repo is None:
+        if repo is None or repo.trust_generation is None:
             raise ValueError("Active repository registration not found.")
         reg = await self.session.scalar(
             select(RegisteredRevision).where(
@@ -807,6 +895,8 @@ class ManagerDiagnosisStore:
                 RegisteredRevision.application_id == req.application_id,
                 RegisteredRevision.repository_id == req.repository_id,
                 RegisteredRevision.status == "active",
+                RegisteredRevision.active_validation_id.is_not(None),
+                RegisteredRevision.validation_trust_generation == repo.trust_generation,
             )
         )
         if reg is None:
@@ -817,18 +907,39 @@ class ManagerDiagnosisStore:
     async def read_registered_manifest(self, request: ManifestReadRequest) -> ManifestReadResponse:
         req = ManifestReadRequest.model_validate(request.model_dump())
         reg = await self.session.scalar(
-            select(RegisteredRevision).where(
+            select(RegisteredRevision)
+            .join(Repository, Repository.id == RegisteredRevision.repository_id)
+            .where(
                 RegisteredRevision.id == req.revision_id,
                 RegisteredRevision.application_id == req.application_id,
                 RegisteredRevision.repository_id == req.repository_id,
                 RegisteredRevision.repository_revision == req.repository_revision,
                 RegisteredRevision.snapshot_id == req.snapshot_id,
                 RegisteredRevision.status == "active",
+                RegisteredRevision.active_validation_id.is_not(None),
+                Repository.trust_status == "active",
+                Repository.trust_generation.is_not(None),
+                RegisteredRevision.validation_trust_generation == Repository.trust_generation,
             )
         )
         if reg is None:
             raise ValueError("Registered revision scope not found or inactive.")
         artifact = await self.session.scalar(select(Artifact).where(Artifact.id == reg.manifest_artifact_id))
+        return _validate_manifest_artifact_and_read(reg, artifact, self.blob_store)
+
+    async def read_manifest_for_validation(self, request: ManifestReadRequest) -> ManifestReadResponse:
+        """Integrity-check historical manifest bytes before issuing a new validation identity."""
+        req = ManifestReadRequest.model_validate(request.model_dump())
+        reg = await self.session.get(RegisteredRevision, req.revision_id)
+        if (
+            reg is None
+            or reg.application_id != req.application_id
+            or reg.repository_id != req.repository_id
+            or reg.repository_revision != req.repository_revision
+            or reg.snapshot_id != req.snapshot_id
+        ):
+            raise ValueError("Registered revision scope not found.")
+        artifact = await self.session.get(Artifact, reg.manifest_artifact_id)
         return _validate_manifest_artifact_and_read(reg, artifact, self.blob_store)
 
     async def read_scoped_source_file(self, request: ScopedSourceFileReadRequest) -> ScopedSourceFileReadResponse:
@@ -855,6 +966,8 @@ class ManagerDiagnosisStore:
                 RegisteredRevision.status == "active",
             )
         )
+        repo = await self.session.get(Repository, req.repository_id)
+        _validate_current_trust_pair(inv, reg, repo)
         if reg is None:
             raise ValueError("Registered revision is missing or revoked.")
         entry = await self.session.scalar(
@@ -896,6 +1009,14 @@ class ManagerDiagnosisStore:
                 ScopedArtifactBinding.snapshot_id == req.snapshot_id,
             )
         )
+        reg = await self.session.scalar(
+            select(RegisteredRevision).where(
+                RegisteredRevision.id == req.revision_id,
+                RegisteredRevision.snapshot_id == req.snapshot_id,
+            )
+        )
+        repo = await self.session.get(Repository, req.repository_id)
+        _validate_current_trust_pair(inv, reg, repo)
         artifact = await self.session.scalar(select(Artifact).where(Artifact.id == req.artifact_id))
         dto, _ = _validate_artifact_binding_metadata(req, binding, artifact)
         return dto
@@ -923,6 +1044,14 @@ class ManagerDiagnosisStore:
                 ScopedArtifactBinding.snapshot_id == req.snapshot_id,
             )
         )
+        reg = await self.session.scalar(
+            select(RegisteredRevision).where(
+                RegisteredRevision.id == req.revision_id,
+                RegisteredRevision.snapshot_id == req.snapshot_id,
+            )
+        )
+        repo = await self.session.get(Repository, req.repository_id)
+        _validate_current_trust_pair(inv, reg, repo)
         artifact = await self.session.scalar(select(Artifact).where(Artifact.id == req.artifact_id))
         meta, blob_key = _validate_artifact_binding_metadata(
             ArtifactMetadataRequest.model_validate(req.model_dump()),

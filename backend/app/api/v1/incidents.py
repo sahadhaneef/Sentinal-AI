@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ...core.config import get_settings
 from ...core.errors import NotFoundError
 from ...core.security import get_current_actor, require_actor, require_permission, verify_csrf
 from ...db.models import (
@@ -275,7 +276,8 @@ async def _build_incident_detail(inc: Incident, db: AsyncSession, actor_id: str)
     )
     can_reject = inc.status == "awaiting_approval"
     can_apply = (
-        inc.status == "approved"
+        get_settings().controlled_apply_enabled
+        and inc.status == "approved"
         and latest_decision is not None
         and latest_decision.decision == "approve"
         and bool(candidates)

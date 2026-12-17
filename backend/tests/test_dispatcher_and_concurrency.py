@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,6 +27,7 @@ from app.db.models import (
 )
 from app.db.session import _enable_sqlite_foreign_keys
 from app.services.manager import ManagerAgent
+from app.trust.contracts import TrustContextDTO
 from app.workers.dispatcher import WorkflowDispatcher
 
 pytestmark = pytest.mark.asyncio
@@ -311,7 +313,9 @@ async def test_concurrent_approve_and_apply_guards(db_session: AsyncSession, tmp
     app.repository_revision = "drifted_rev"
     await db_session.commit()
 
-    with pytest.raises(CandidateStaleError):
+    from app.core.errors import ControlledApplyDisabledError
+
+    with pytest.raises(ControlledApplyDisabledError):
         await manager.apply_approved_patch(inc_id, cid, cand.patch_hash, cand.base_revision)
 
 
@@ -366,6 +370,18 @@ async def test_independent_sessions_concurrent_diagnosis_acceptance_and_review(t
                 application_id=admission.application_id,
                 repository_revision=admission.repository_revision,
                 snapshot_id=admission.snapshot_id,
+                invocation_id=admission.invocation_id,
+                execution_id=admission.execution_id,
+                trust_context=TrustContextDTO(
+                    application_id=admission.application_id,
+                    repository_id=admission.repository_id,
+                    repository_trust_generation=admission.repository_trust_generation,
+                    revision_id=admission.revision_id,
+                    repository_revision=admission.repository_revision,
+                    snapshot_id=admission.snapshot_id,
+                    revision_validation_id=admission.revision_validation_id,
+                    revision_validation_epoch=admission.revision_validation_epoch,
+                ),
                 hypothesis="Concurrent acceptance race test.",
                 confidence_label="high",
                 uncertainty="None.",
@@ -541,12 +557,12 @@ async def test_independent_sessions_concurrent_job_claim_and_patch_approval(tmp_
         await engine.dispose()
 
 
-async def _prepare_approved_diagnosis(session: AsyncSession, tmp_path: Path):
+async def _prepare_approved_diagnosis(session: AsyncSession, tmp_path: Path, *, application_id: str = "app_demo"):
     from app.services.diagnosis_supervisor import DiagnosisSupervisor
 
     from .test_diagnosis_supervisor import _registered_incident, _Worker
 
-    inc, reg, _, blob_store = await _registered_incident(session, tmp_path, application_id="app_demo")
+    inc, reg, _, blob_store = await _registered_incident(session, tmp_path, application_id=application_id)
     diag_res = await DiagnosisSupervisor(session, blob_store).execute_diagnosis(incident_id=inc.id, worker=_Worker())
     diag = await session.get(Diagnosis, diag_res["diagnosis_id"])
     mgr = ManagerAgent(session)
@@ -563,16 +579,480 @@ async def _prepare_approved_diagnosis(session: AsyncSession, tmp_path: Path):
     return inc, reg, mgr
 
 
-async def _prepare_proposed_candidate(session: AsyncSession, tmp_path: Path):
+async def _prepare_proposed_candidate(session: AsyncSession, tmp_path: Path, *, application_id: str = "app_demo"):
     from app.db.models import PatchCandidate
 
-    inc, reg, mgr = await _prepare_approved_diagnosis(session, tmp_path)
+    inc, reg, mgr = await _prepare_approved_diagnosis(session, tmp_path, application_id=application_id)
     repair_res = await mgr.run_repair_stage(inc.id)
     cand = await session.get(PatchCandidate, repair_res["candidate_id"])
     assert cand is not None
     assert cand.revision_id == inc.revision_id
     assert cand.snapshot_id == inc.snapshot_id
     return inc, reg, mgr, cand
+
+
+async def test_legacy_candidate_remains_auditable_but_cannot_be_approved(db_session: AsyncSession, tmp_path: Path):
+    from app.core.errors import CandidateStaleError
+    from app.db.models import ApprovalDecision, PatchCandidate
+
+    inc, _, mgr, candidate = await _prepare_proposed_candidate(db_session, tmp_path)
+    tested = await mgr.run_testing_stage(inc.id)
+    assert tested["all_passed"] is True
+
+    candidate.repository_id = None
+    candidate.repository_trust_generation = None
+    candidate.revision_id = None
+    candidate.snapshot_id = None
+    candidate.revision_validation_id = None
+    candidate.revision_validation_epoch = None
+    candidate.testing_run_id = None
+    await db_session.commit()
+
+    historical_candidate = await db_session.get(PatchCandidate, candidate.id)
+    assert historical_candidate is not None
+    assert historical_candidate.status == "validated"
+    assert historical_candidate.patch_hash == candidate.patch_hash
+    assert historical_candidate.repository_id is None
+    assert historical_candidate.repository_trust_generation is None
+    assert historical_candidate.revision_validation_id is None
+    assert historical_candidate.revision_validation_epoch is None
+
+    with pytest.raises(CandidateStaleError):
+        await mgr.approve_candidate(
+            inc.id, candidate.id, candidate.patch_hash, candidate.base_revision, "approve", "legacy_reviewer", "audit"
+        )
+
+    assert (
+        await db_session.scalar(select(ApprovalDecision).where(ApprovalDecision.candidate_id == candidate.id)) is None
+    )
+    historical_candidate = await db_session.get(PatchCandidate, candidate.id)
+    assert historical_candidate is not None and historical_candidate.status == "stale"
+
+
+async def test_legacy_passed_validation_remains_auditable_but_cannot_authorize_approval(
+    db_session: AsyncSession, tmp_path: Path
+):
+    from app.core.errors import TestsNotPassedError
+    from app.db.models import ApprovalDecision, ValidationResult
+
+    inc, _, mgr, candidate = await _prepare_proposed_candidate(db_session, tmp_path)
+    tested = await mgr.run_testing_stage(inc.id)
+    assert tested["all_passed"] is True
+    validation = await db_session.scalar(select(ValidationResult).where(ValidationResult.candidate_id == candidate.id))
+    assert validation is not None and validation.status == "passed"
+
+    validation.repository_id = None
+    validation.repository_trust_generation = None
+    validation.revision_id = None
+    validation.snapshot_id = None
+    validation.revision_validation_id = None
+    validation.revision_validation_epoch = None
+    validation.workflow_run_id = None
+    validation.testing_run_id = None
+    await db_session.commit()
+
+    historical_validation = await db_session.get(ValidationResult, validation.id)
+    assert historical_validation is not None and historical_validation.status == "passed"
+    assert historical_validation.candidate_id == candidate.id
+    assert historical_validation.patch_hash == candidate.patch_hash
+    assert historical_validation.repository_id is None
+    assert historical_validation.repository_trust_generation is None
+    assert historical_validation.revision_validation_id is None
+    assert historical_validation.revision_validation_epoch is None
+
+    with pytest.raises(TestsNotPassedError):
+        await mgr.approve_candidate(
+            inc.id, candidate.id, candidate.patch_hash, candidate.base_revision, "approve", "legacy_reviewer", "audit"
+        )
+
+    assert (
+        await db_session.scalar(select(ApprovalDecision).where(ApprovalDecision.candidate_id == candidate.id)) is None
+    )
+    historical_validation = await db_session.get(ValidationResult, validation.id)
+    assert historical_validation is not None and historical_validation.status == "passed"
+
+
+async def test_legacy_candidate_and_passed_validation_together_cannot_authorize_approval(
+    db_session: AsyncSession, tmp_path: Path
+):
+    from app.core.errors import CandidateStaleError
+    from app.db.models import ApprovalDecision, PatchCandidate, ValidationResult
+
+    inc, _, mgr, candidate = await _prepare_proposed_candidate(db_session, tmp_path)
+    tested = await mgr.run_testing_stage(inc.id)
+    assert tested["all_passed"] is True
+    validation = await db_session.scalar(select(ValidationResult).where(ValidationResult.candidate_id == candidate.id))
+    assert validation is not None and validation.status == "passed"
+
+    candidate.repository_id = None
+    candidate.repository_trust_generation = None
+    candidate.revision_id = None
+    candidate.snapshot_id = None
+    candidate.revision_validation_id = None
+    candidate.revision_validation_epoch = None
+    candidate.testing_run_id = None
+    validation.repository_id = None
+    validation.repository_trust_generation = None
+    validation.revision_id = None
+    validation.snapshot_id = None
+    validation.revision_validation_id = None
+    validation.revision_validation_epoch = None
+    validation.workflow_run_id = None
+    validation.testing_run_id = None
+    await db_session.commit()
+
+    historical_candidate = await db_session.get(PatchCandidate, candidate.id)
+    historical_validation = await db_session.get(ValidationResult, validation.id)
+    assert historical_candidate is not None and historical_candidate.patch_hash == candidate.patch_hash
+    assert historical_validation is not None and historical_validation.status == "passed"
+    assert historical_validation.candidate_id == historical_candidate.id
+    assert historical_candidate.repository_trust_generation is None
+    assert historical_validation.repository_trust_generation is None
+
+    with pytest.raises(CandidateStaleError):
+        await mgr.approve_candidate(
+            inc.id, candidate.id, candidate.patch_hash, candidate.base_revision, "approve", "legacy_reviewer", "audit"
+        )
+
+    assert (
+        await db_session.scalar(select(ApprovalDecision).where(ApprovalDecision.candidate_id == candidate.id)) is None
+    )
+    assert (await db_session.get(ValidationResult, validation.id)).status == "passed"
+
+
+@pytest.mark.parametrize(
+    ("field", "incorrect_value", "error_fragment"),
+    [
+        ("trust_context.revision_validation_id", "incorrect_validation_id", "trust_context does not match"),
+        ("trust_context.revision_validation_epoch", 999, "trust_context does not match"),
+        ("workflow_run_id", "incorrect_workflow_run_id", "workflow_run_id does not match"),
+        ("candidate_id", "incorrect_candidate_id", "candidate_id does not match"),
+        ("patch_hash", "0" * 64, "patch_hash does not match"),
+        ("testing_run_id", "incorrect_testing_run_id", "testing_run_id does not match"),
+    ],
+)
+async def test_testing_result_identity_mismatch_is_not_accepted(
+    db_session: AsyncSession,
+    tmp_path: Path,
+    field: str,
+    incorrect_value: str | int,
+    error_fragment: str,
+):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import AgentExecution, IncidentEvent, ValidationResult
+
+    inc, _, mgr, candidate = await _prepare_proposed_candidate(db_session, tmp_path)
+    registry = get_registry()
+    original_testing = registry.get(AgentType.TESTING)
+
+    class MismatchedTestingResultAgent(AgentProtocol):
+        agent_type = AgentType.TESTING
+        name = "mismatched_testing_result"
+        owner = "test"
+        responsibility = "Return valid Testing evidence with one incorrect reserved identity field."
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            output = await original_testing.execute(inp)
+            assert output.success
+            changed = dict(output.data)
+            if field.startswith("trust_context."):
+                trust_context = dict(changed["trust_context"])
+                trust_context[field.split(".", 1)[1]] = incorrect_value
+                changed["trust_context"] = trust_context
+            else:
+                changed[field] = incorrect_value
+            output.data = changed
+            return output
+
+    registry.register(MismatchedTestingResultAgent())
+    try:
+        result = await mgr.run_testing_stage(inc.id)
+    finally:
+        registry.register(original_testing)
+
+    assert result["all_passed"] is False
+    assert error_fragment in " ".join(result["validation_errors"])
+    await db_session.refresh(candidate)
+    assert candidate.status == "failed"
+    validations = (
+        await db_session.scalars(select(ValidationResult).where(ValidationResult.candidate_id == candidate.id))
+    ).all()
+    assert validations
+    assert all(validation.status != "passed" for validation in validations)
+    execution = await db_session.scalar(
+        select(AgentExecution).where(
+            AgentExecution.run_id == candidate.run_id,
+            AgentExecution.agent_type == "testing",
+        )
+    )
+    assert execution is not None and execution.status == "error"
+    audit = await db_session.scalar(
+        select(IncidentEvent).where(
+            IncidentEvent.incident_id == inc.id,
+            IncidentEvent.event_type == "revision_requested",
+        )
+    )
+    assert audit is not None and error_fragment in audit.payload_json
+
+
+async def test_valid_current_generation_testing_evidence_is_accepted(db_session: AsyncSession, tmp_path: Path):
+    from app.db.models import ValidationResult
+
+    inc, _, mgr, candidate = await _prepare_proposed_candidate(db_session, tmp_path)
+    result = await mgr.run_testing_stage(inc.id)
+
+    assert result["all_passed"] is True
+    assert result["status"] == "passed"
+    await db_session.refresh(candidate)
+    assert candidate.status == "validated"
+    evidence = await db_session.scalar(
+        select(ValidationResult).where(
+            ValidationResult.candidate_id == candidate.id,
+            ValidationResult.status == "passed",
+        )
+    )
+    assert evidence is not None
+    assert evidence.repository_trust_generation == candidate.repository_trust_generation
+    assert evidence.revision_validation_id == candidate.revision_validation_id
+    assert evidence.revision_validation_epoch == candidate.revision_validation_epoch
+    assert evidence.snapshot_id == candidate.snapshot_id
+    assert evidence.workflow_run_id == inc.active_run_id
+    assert evidence.testing_run_id == candidate.testing_run_id
+    assert evidence.patch_hash == candidate.patch_hash
+
+
+async def test_repair_result_with_mismatched_reserved_candidate_id_is_rejected(
+    db_session: AsyncSession, tmp_path: Path
+):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import Artifact, PatchCandidate
+
+    inc, _, mgr = await _prepare_approved_diagnosis(db_session, tmp_path)
+    registry = get_registry()
+    original_repair = registry.get(AgentType.REPAIR)
+
+    class IncorrectCandidateIdRepairAgent(AgentProtocol):
+        agent_type = AgentType.REPAIR
+        name = "incorrect_candidate_id_repair"
+        owner = "test"
+        responsibility = "Return a valid Repair result with an incorrect candidate identity."
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            output = await original_repair.execute(inp)
+            assert output.success and output.data["candidate_id"] == inp.extra["candidate_id"]
+            output.data["candidate_id"] = "cand_incorrect_reserved_id"
+            return output
+
+    existing_diff_artifact_ids = set(
+        (await db_session.scalars(select(Artifact.id).where(Artifact.kind == "diff"))).all()
+    )
+    registry.register(IncorrectCandidateIdRepairAgent())
+    try:
+        result = await mgr.run_repair_stage(inc.id)
+    finally:
+        registry.register(original_repair)
+
+    assert result["status"] == "manual_review"
+    assert "candidate_id does not match the Manager reservation" in result["error"]
+    assert await db_session.scalar(select(PatchCandidate).where(PatchCandidate.incident_id == inc.id)) is None
+    persisted_diff_artifact_ids = set(
+        (await db_session.scalars(select(Artifact.id).where(Artifact.kind == "diff"))).all()
+    )
+    assert persisted_diff_artifact_ids == existing_diff_artifact_ids
+
+
+async def test_repair_result_with_mismatched_workflow_run_id_is_rejected(db_session: AsyncSession, tmp_path: Path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import Artifact, IncidentEvent, PatchCandidate
+
+    inc, _, mgr = await _prepare_approved_diagnosis(db_session, tmp_path)
+    registry = get_registry()
+    original_repair = registry.get(AgentType.REPAIR)
+
+    class IncorrectWorkflowRunIdRepairAgent(AgentProtocol):
+        agent_type = AgentType.REPAIR
+        name = "incorrect_workflow_run_id_repair"
+        owner = "test"
+        responsibility = "Return a valid result with an incorrect workflow run ID."
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            output = await original_repair.execute(inp)
+            assert output.success and output.data["workflow_run_id"] == inp.run_id
+            output.data = {**output.data, "workflow_run_id": "incorrect_workflow_run_id"}
+            return output
+
+    before_artifacts = set((await db_session.scalars(select(Artifact.id).where(Artifact.kind == "diff"))).all())
+    registry.register(IncorrectWorkflowRunIdRepairAgent())
+    try:
+        result = await mgr.run_repair_stage(inc.id)
+    finally:
+        registry.register(original_repair)
+
+    assert result["status"] == "manual_review"
+    assert "workflow run does not match Manager state" in result["error"]
+    assert await db_session.scalar(select(PatchCandidate).where(PatchCandidate.incident_id == inc.id)) is None
+    assert set((await db_session.scalars(select(Artifact.id).where(Artifact.kind == "diff"))).all()) == before_artifacts
+    audit = await db_session.scalar(
+        select(IncidentEvent).where(IncidentEvent.incident_id == inc.id, IncidentEvent.event_type == "manual_review")
+    )
+    assert audit is not None and result["error"] in audit.payload_json
+
+
+async def test_repair_result_with_mismatched_testing_run_id_is_rejected(db_session: AsyncSession, tmp_path: Path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import Artifact, IncidentEvent, PatchCandidate
+
+    inc, _, mgr = await _prepare_approved_diagnosis(db_session, tmp_path)
+    registry = get_registry()
+    original_repair = registry.get(AgentType.REPAIR)
+
+    class IncorrectTestingRunIdRepairAgent(AgentProtocol):
+        agent_type = AgentType.REPAIR
+        name = "incorrect_testing_run_id_repair"
+        owner = "test"
+        responsibility = "Return a valid result with an incorrect Testing run ID."
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            output = await original_repair.execute(inp)
+            assert output.success and output.data["testing_run_id"] == inp.extra["testing_run_id"]
+            output.data = {**output.data, "testing_run_id": "incorrect_testing_run_id"}
+            return output
+
+    before_artifacts = set((await db_session.scalars(select(Artifact.id).where(Artifact.kind == "diff"))).all())
+    registry.register(IncorrectTestingRunIdRepairAgent())
+    try:
+        result = await mgr.run_repair_stage(inc.id)
+    finally:
+        registry.register(original_repair)
+
+    assert result["status"] == "manual_review"
+    assert "testing_run_id does not match the Manager reservation" in result["error"]
+    assert await db_session.scalar(select(PatchCandidate).where(PatchCandidate.incident_id == inc.id)) is None
+    assert set((await db_session.scalars(select(Artifact.id).where(Artifact.kind == "diff"))).all()) == before_artifacts
+    audit = await db_session.scalar(
+        select(IncidentEvent).where(IncidentEvent.incident_id == inc.id, IncidentEvent.event_type == "manual_review")
+    )
+    assert audit is not None and result["error"] in audit.payload_json
+
+
+@pytest.mark.parametrize(
+    ("field", "incorrect_value"),
+    [
+        ("repository_trust_generation", 999),
+        ("revision_validation_id", "incorrect_validation_id"),
+        ("revision_validation_epoch", 999),
+        ("snapshot_id", "incorrect_snapshot_id"),
+    ],
+)
+async def test_repair_result_with_mismatched_trust_context_is_rejected(
+    db_session: AsyncSession,
+    tmp_path: Path,
+    field: str,
+    incorrect_value: str | int,
+):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import Artifact, IncidentEvent, PatchCandidate
+
+    inc, _, mgr = await _prepare_approved_diagnosis(db_session, tmp_path)
+    registry = get_registry()
+    original_repair = registry.get(AgentType.REPAIR)
+
+    class IncorrectTrustContextRepairAgent(AgentProtocol):
+        agent_type = AgentType.REPAIR
+        name = "incorrect_trust_context_repair"
+        owner = "test"
+        responsibility = "Return a valid result with one incorrect trust context field."
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            output = await original_repair.execute(inp)
+            assert output.success and output.data["trust_context"] == inp.extra["trust_context"]
+            context = dict(output.data["trust_context"])
+            context[field] = incorrect_value
+            output.data = {**output.data, "trust_context": context}
+            return output
+
+    before_artifacts = set((await db_session.scalars(select(Artifact.id).where(Artifact.kind == "diff"))).all())
+    registry.register(IncorrectTrustContextRepairAgent())
+    try:
+        result = await mgr.run_repair_stage(inc.id)
+    finally:
+        registry.register(original_repair)
+
+    assert result["status"] == "manual_review"
+    assert "trust_context does not match the Manager-issued context" in result["error"]
+    assert await db_session.scalar(select(PatchCandidate).where(PatchCandidate.incident_id == inc.id)) is None
+    assert set((await db_session.scalars(select(Artifact.id).where(Artifact.kind == "diff"))).all()) == before_artifacts
+    audit = await db_session.scalar(
+        select(IncidentEvent).where(IncidentEvent.incident_id == inc.id, IncidentEvent.event_type == "manual_review")
+    )
+    assert audit is not None and result["error"] in audit.payload_json
+
+
+async def test_repair_result_from_outdated_repository_generation_is_rejected(db_session: AsyncSession, tmp_path: Path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import Artifact, IncidentEvent, PatchCandidate, Repository
+    from app.services.blob_store import ContentAddressedBlobStore
+
+    inc, _, mgr = await _prepare_approved_diagnosis(db_session, tmp_path)
+    repo = await db_session.get(Repository, inc.repository_id)
+    assert repo is not None and repo.trust_generation is not None
+    initial_generation = repo.trust_generation
+    registry = get_registry()
+    original_repair = registry.get(AgentType.REPAIR)
+
+    class StaleGenerationRepairAgent(AgentProtocol):
+        agent_type = AgentType.REPAIR
+        name = "stale_generation_repair"
+        owner = "test"
+        responsibility = "Return a previously valid result after repository trust advances."
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            output = await original_repair.execute(inp)
+            assert output.success
+            assert output.data["trust_context"]["repository_trust_generation"] == initial_generation
+            trust = ManagerAgent(db_session)
+            revoked = await trust.revoke_repository(
+                repo.id, expected_generation=initial_generation, actor_id="test", reason="acceptance race"
+            )
+            active = await trust.reactivate_repository(
+                repo.id, expected_generation=revoked.trust_generation, actor_id="test", reason="acceptance race"
+            )
+            current_context = await trust.revalidate_revision(
+                inc.revision_id,
+                actor_id="test",
+                reason="acceptance race",
+                blob_store=ContentAddressedBlobStore(tmp_path / "blobs"),
+            )
+            assert active.trust_generation == initial_generation + 2
+            assert current_context.repository_trust_generation == initial_generation + 2
+            return output
+
+    before_artifacts = set((await db_session.scalars(select(Artifact.id).where(Artifact.kind == "diff"))).all())
+    registry.register(StaleGenerationRepairAgent())
+    try:
+        result = await mgr.run_repair_stage(inc.id)
+    finally:
+        registry.register(original_repair)
+
+    assert result["status"] == "manual_review"
+    assert await db_session.scalar(select(PatchCandidate).where(PatchCandidate.incident_id == inc.id)) is None
+    assert set((await db_session.scalars(select(Artifact.id).where(Artifact.kind == "diff"))).all()) == before_artifacts
+    audit = await db_session.scalar(
+        select(IncidentEvent).where(IncidentEvent.incident_id == inc.id, IncidentEvent.event_type == "manual_review")
+    )
+    assert audit is not None
 
 
 async def _move_incident_to_new_active_run(session: AsyncSession, incident: Incident, old_run: IncidentRun):
@@ -621,7 +1101,9 @@ async def test_previous_run_candidate_cannot_be_approved_or_applied(db_session: 
         )
     )
     await db_session.commit()
-    with pytest.raises(CandidateStaleError):
+    from app.core.errors import ControlledApplyDisabledError
+
+    with pytest.raises(ControlledApplyDisabledError):
         await mgr.apply_approved_patch(inc.id, candidate.id, candidate.patch_hash, candidate.base_revision)
 
 
@@ -849,7 +1331,9 @@ async def test_repair_reassignment_from_independent_session_rejects_late_result(
         await engine.dispose()
 
 
-async def test_revision_revoked_during_testing_preserves_audit_and_marks_stale(db_session: AsyncSession, tmp_path):
+async def test_revision_revoked_during_testing_preserves_audit_and_marks_stale(
+    db_session: AsyncSession, db_engine, tmp_path
+):
     from app.agents.registry import AgentProtocol, AgentType, get_registry
     from app.db.models import Incident, IncidentEvent, PatchCandidate, RegisteredRevision, ValidationResult
 
@@ -866,9 +1350,11 @@ async def test_revision_revoked_during_testing_preserves_audit_and_marks_stale(d
         outputs = []
 
         async def execute(self, inp):
-            r = await db_session.get(RegisteredRevision, inc.revision_id)
-            r.status = "revoked"
-            await db_session.commit()
+            factory = async_sessionmaker(bind=db_engine, expire_on_commit=False)
+            async with factory() as revoker:
+                r = await revoker.get(RegisteredRevision, inc.revision_id)
+                r.status = "revoked"
+                await revoker.commit()
             return await orig_testing.execute(inp)
 
     registry.register(_RevokingTestingAgent())
@@ -884,8 +1370,7 @@ async def test_revision_revoked_during_testing_preserves_audit_and_marks_stale(d
         assert refreshed_inc.status == "manual_review"
 
         vr = await db_session.scalar(select(ValidationResult).where(ValidationResult.candidate_id == cand.id))
-        assert vr is not None
-        assert vr.status == "rejected"
+        assert vr is None
 
         ev = await db_session.scalar(
             select(IncidentEvent).where(
@@ -930,67 +1415,110 @@ async def test_revision_revoked_after_approval_before_apply(db_session: AsyncSes
     reg_row.status = "revoked"
     await db_session.commit()
 
-    with pytest.raises(CandidateStaleError):
+    from app.core.errors import ControlledApplyDisabledError
+
+    with pytest.raises(ControlledApplyDisabledError):
         await mgr.apply_approved_patch(inc.id, cand.id, cand.patch_hash, cand.base_revision)
 
     refreshed_cand = await db_session.get(PatchCandidate, cand.id)
-    assert refreshed_cand.status == "stale"
+    assert refreshed_cand.status == "approved"
 
 
-async def test_testing_lease_expiry_rejects_acceptance(db_session: AsyncSession, tmp_path):
+async def test_testing_lease_expiry_rejects_acceptance(tmp_path: Path):
+    from sqlalchemy import update
+
     from app.agents.registry import AgentProtocol, AgentType, get_registry
     from app.db.models import Incident, IncidentEvent, PatchCandidate, ValidationResult
 
-    inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
-    inc_id = inc.id
-    cand_id = cand.id
-    disp = WorkflowDispatcher("worker_exp")
-    job = await disp.enqueue_job(db_session, inc_id)
-    claimed = await disp.claim_job(db_session, job_id=job.id)
-    assert claimed is not None
-
+    engine, factory = await _make_file_session_factory(tmp_path)
+    entered_worker = asyncio.Event()
+    lease_expired = asyncio.Event()
     registry = get_registry()
     orig_testing = registry.get(AgentType.TESTING)
-
-    class _ExpiringTestingAgent(AgentProtocol):
-        agent_type = AgentType.TESTING
-        name = "expiring_testing"
-        owner = "test"
-        responsibility = "test"
-        inputs = []
-        outputs = []
-
-        async def execute(self, inp):
-            j = await db_session.get(WorkflowJob, claimed.id)
-            j.lease_expires_at = datetime.now(UTC) - timedelta(seconds=10)
-            await db_session.commit()
-            return await orig_testing.execute(inp)
-
-    registry.register(_ExpiringTestingAgent())
     try:
-        with pytest.raises(ConflictError):
-            await mgr.run_testing_stage(
-                inc_id,
-                lease_owner=disp.worker_id,
-                job_id=claimed.id,
-                lease_generation=claimed.lease_generation,
+        async with factory() as db_session:
+            db_session.add(
+                Application(
+                    id="app_demo",
+                    name="Lease race test",
+                    description="temporary file-backed concurrency fixture",
+                    workspace_key="lease-race",
+                    repository_revision="abc123",
+                    monitoring_enabled=True,
+                    status="healthy",
+                    supported_errors="[]",
+                )
             )
+            await db_session.commit()
+            inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
+            inc_id, cand_id = inc.id, cand.id
+            disp = WorkflowDispatcher("worker_exp")
+            job = await disp.enqueue_job(db_session, inc_id)
+            claimed = await disp.claim_job(db_session, job_id=job.id)
+            assert claimed is not None
+            job_id, generation = claimed.id, claimed.lease_generation
 
-        refreshed_cand = await db_session.get(PatchCandidate, cand_id)
-        assert refreshed_cand.status == "proposed"
-        refreshed_inc = await db_session.get(Incident, inc_id)
-        assert refreshed_inc.status == "validating"
-        vr = await db_session.scalar(select(ValidationResult).where(ValidationResult.candidate_id == cand_id))
-        assert vr is not None and vr.status == "rejected"
-        ev = await db_session.scalar(
-            select(IncidentEvent).where(
-                IncidentEvent.incident_id == inc_id,
-                IncidentEvent.event_type == "testing_result_rejected",
+            class _ExpiringTestingAgent(AgentProtocol):
+                agent_type = AgentType.TESTING
+                name = "expiring_testing"
+                owner = "test"
+                responsibility = "test"
+                inputs = []
+                outputs = []
+
+                async def execute(self, inp):
+                    entered_worker.set()
+                    await lease_expired.wait()
+                    return await orig_testing.execute(inp)
+
+            registry.register(_ExpiringTestingAgent())
+            stage_task = asyncio.create_task(
+                mgr.run_testing_stage(
+                    inc_id,
+                    lease_owner=disp.worker_id,
+                    job_id=job_id,
+                    lease_generation=generation,
+                )
             )
-        )
-        assert ev is not None
+            await entered_worker.wait()
+            async with factory() as leaser:
+                await leaser.execute(
+                    update(WorkflowJob)
+                    .where(
+                        WorkflowJob.id == job_id,
+                        WorkflowJob.worker_id == disp.worker_id,
+                        WorkflowJob.lease_generation == generation,
+                    )
+                    .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=10))
+                )
+                await leaser.commit()
+            lease_expired.set()
+
+            with pytest.raises(ConflictError):
+                await stage_task
+            refreshed_cand = await db_session.get(PatchCandidate, cand_id)
+            assert refreshed_cand.status == "proposed"
+            refreshed_inc = await db_session.get(Incident, inc_id)
+            assert refreshed_inc.status == "validating"
+            assert (
+                await db_session.scalar(select(ValidationResult).where(ValidationResult.candidate_id == cand_id))
+                is None
+            )
+            ev = await db_session.scalar(
+                select(IncidentEvent).where(
+                    IncidentEvent.incident_id == inc_id,
+                    IncidentEvent.event_type == "testing_result_rejected",
+                )
+            )
+            assert ev is not None
+            event_payload = json.loads(ev.payload_json)
+            assert event_payload["lease_generation"] == generation
+            assert event_payload["reason"]
+            assert event_payload["invocation_id"] is None
+            assert event_payload["invocation_id_reason"]
     finally:
         registry.register(orig_testing)
+        await engine.dispose()
 
 
 async def test_testing_lease_reassigned_rejects_old_worker(db_session: AsyncSession, tmp_path):
@@ -1181,6 +1709,405 @@ async def test_concurrent_testing_result_acceptance_independent_sessions(tmp_pat
             final_cand = await check_session.get(PatchCandidate, cand_id)
             assert final_cand.status == "validated"
     finally:
+        await engine.dispose()
+
+
+async def test_repository_revocation_orders_testing_acceptance_independent_sessions(tmp_path: Path):
+    """Acceptance linearizes at Manager's trust CAS; a later revoke makes it historical."""
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.core.errors import ControlledApplyDisabledError
+    from app.db.models import ApprovalDecision, IncidentEvent, PatchCandidate, Repository, ValidationResult
+
+    engine, factory = await _make_file_session_factory(tmp_path)
+    registry = get_registry()
+    original_testing = registry.get(AgentType.TESTING)
+    try:
+        async with factory() as setup:
+            setup.add(
+                Application(
+                    id="app_demo",
+                    name="Trust race test",
+                    description="file backed trust acceptance race",
+                    workspace_key="trust-race",
+                    repository_revision="abc123",
+                    monitoring_enabled=True,
+                    status="degraded",
+                    supported_errors='["NullReferenceError"]',
+                )
+            )
+            await setup.commit()
+
+        # Ordering A: the complete Manager Testing transaction commits first.
+        async with factory() as setup:
+            inc, _, _, candidate = await _prepare_proposed_candidate(setup, tmp_path)
+            incident_id, candidate_id = inc.id, candidate.id
+            repository_id = inc.repository_id
+            generation = candidate.repository_trust_generation
+
+        acceptance_committed = asyncio.Event()
+        original_execute = original_testing.execute
+
+        class _SignalAfterTesting(AgentProtocol):
+            agent_type = AgentType.TESTING
+            name = "signal_after_testing"
+            owner = "test"
+            responsibility = "test"
+            inputs = []
+            outputs = []
+
+            async def execute(self, inp):
+                result = await original_execute(inp)
+                acceptance_committed.set()
+                return result
+
+        registry.register(_SignalAfterTesting())
+        async with factory() as testing_session:
+            accepted = await ManagerAgent(testing_session).run_testing_stage(incident_id)
+        assert acceptance_committed.is_set()
+        assert accepted["all_passed"] is True
+
+        async with factory() as revoker:
+            revoked = await ManagerAgent(revoker).revoke_repository(
+                repository_id, expected_generation=generation, actor_id="test", reason="after Testing acceptance"
+            )
+        assert revoked.trust_generation == generation + 1
+
+        async with factory() as reviewer:
+            evidence = await reviewer.scalar(
+                select(ValidationResult).where(ValidationResult.candidate_id == candidate_id)
+            )
+            assert evidence is not None and evidence.status == "passed"
+            assert evidence.repository_trust_generation == generation
+            with pytest.raises(CandidateStaleError):
+                await ManagerAgent(reviewer).approve_candidate(
+                    incident_id,
+                    candidate_id,
+                    candidate.patch_hash,
+                    candidate.base_revision,
+                    "approve",
+                    "reviewer",
+                    "old",
+                )
+            with pytest.raises(ControlledApplyDisabledError):
+                await ManagerAgent(reviewer).apply_approved_patch(
+                    incident_id, candidate_id, candidate.patch_hash, candidate.base_revision
+                )
+            assert (
+                await reviewer.scalar(select(ApprovalDecision).where(ApprovalDecision.candidate_id == candidate_id))
+                is None
+            )
+
+        # Ordering B: Testing is suspended after dispatch; independent revocation commits before Manager acceptance.
+        async with factory() as setup:
+            setup.add(
+                Application(
+                    id="app_demo_second",
+                    name="Trust race second scenario",
+                    description="independent old-generation candidate",
+                    workspace_key="trust-race-second",
+                    repository_revision="abc123",
+                    monitoring_enabled=True,
+                    status="degraded",
+                    supported_errors='["NullReferenceError"]',
+                )
+            )
+            await setup.commit()
+            inc2, _, _, candidate2 = await _prepare_proposed_candidate(
+                setup, tmp_path, application_id="app_demo_second"
+            )
+            incident2_id, candidate2_id = inc2.id, candidate2.id
+            repository2_id = inc2.repository_id
+            generation2 = candidate2.repository_trust_generation
+
+        dispatched = asyncio.Event()
+        resume_worker = asyncio.Event()
+
+        class _PausedTesting(AgentProtocol):
+            agent_type = AgentType.TESTING
+            name = "paused_testing_for_repository_revoke"
+            owner = "test"
+            responsibility = "test"
+            inputs = []
+            outputs = []
+
+            async def execute(self, inp):
+                dispatched.set()
+                await resume_worker.wait()
+                return await original_execute(inp)
+
+        registry.register(_PausedTesting())
+
+        async def _accept_after_pause():
+            async with factory() as acceptance_session:
+                return await ManagerAgent(acceptance_session).run_testing_stage(incident2_id)
+
+        acceptance_task = asyncio.create_task(_accept_after_pause())
+        await dispatched.wait()
+        async with factory() as revoker:
+            revoked2 = await ManagerAgent(revoker).revoke_repository(
+                repository2_id, expected_generation=generation2, actor_id="test", reason="before Testing acceptance"
+            )
+        assert revoked2.trust_generation == generation2 + 1
+        resume_worker.set()
+        rejected = await acceptance_task
+        assert rejected["status"] == "manual_review"
+        assert rejected["all_passed"] is False
+
+        async with factory() as audit:
+            stale_candidate = await audit.get(PatchCandidate, candidate2_id)
+            assert stale_candidate.status == "stale"
+            assert (
+                await audit.scalar(select(ValidationResult).where(ValidationResult.candidate_id == candidate2_id))
+                is None
+            )
+            rejected_event = await audit.scalar(
+                select(IncidentEvent).where(
+                    IncidentEvent.incident_id == incident2_id,
+                    IncidentEvent.event_type == "testing_rejected_revoked",
+                )
+            )
+            assert rejected_event is not None
+            assert rejected_event.run_id == candidate2.run_id
+            repository = await audit.get(Repository, repository2_id)
+            assert repository.trust_generation == generation2 + 1
+    finally:
+        registry.register(original_testing)
+        await engine.dispose()
+
+
+async def test_repository_revocation_orders_human_approval_independent_sessions(tmp_path: Path):
+    """Approval and repository revocation serialize through Manager's trust checks."""
+    from app.core.errors import ControlledApplyDisabledError
+    from app.db.models import ApprovalDecision, PatchCandidate, Repository, ValidationResult
+
+    engine, factory = await _make_file_session_factory(tmp_path)
+    try:
+        async with factory() as setup:
+            setup.add(
+                Application(
+                    id="app_demo",
+                    name="Approval trust race A",
+                    description="file backed approval/revocation ordering",
+                    workspace_key="approval-trust-race-a",
+                    repository_revision="abc123",
+                    monitoring_enabled=True,
+                    status="degraded",
+                    supported_errors='["NullReferenceError"]',
+                )
+            )
+            await setup.commit()
+            inc, _, _, candidate = await _prepare_proposed_candidate(setup, tmp_path)
+            incident_id, candidate_id = inc.id, candidate.id
+            repository_id = inc.repository_id
+            generation = candidate.repository_trust_generation
+            tested = await ManagerAgent(setup).run_testing_stage(incident_id)
+            assert tested["all_passed"] is True
+
+        approval_committed = asyncio.Event()
+
+        async def _approve_then_signal() -> None:
+            async with factory() as approver:
+                await ManagerAgent(approver).approve_candidate(
+                    incident_id,
+                    candidate_id,
+                    candidate.patch_hash,
+                    candidate.base_revision,
+                    "approve",
+                    "reviewer_a",
+                    "approved before revoke",
+                )
+                approval_committed.set()
+
+        approval_task = asyncio.create_task(_approve_then_signal())
+        await approval_committed.wait()
+        async with factory() as revoker:
+            revoked = await ManagerAgent(revoker).revoke_repository(
+                repository_id, expected_generation=generation, actor_id="test", reason="after approval"
+            )
+        await approval_task
+        assert revoked.trust_generation == generation + 1
+
+        async with factory() as audit:
+            approval = await audit.scalar(select(ApprovalDecision).where(ApprovalDecision.candidate_id == candidate_id))
+            evidence = await audit.scalar(select(ValidationResult).where(ValidationResult.candidate_id == candidate_id))
+            assert approval is not None
+            assert approval.repository_trust_generation == generation
+            assert evidence is not None and evidence.status == "passed"
+            assert evidence.repository_trust_generation == generation
+            with pytest.raises(ControlledApplyDisabledError):
+                await ManagerAgent(audit).apply_approved_patch(
+                    incident_id, candidate_id, candidate.patch_hash, candidate.base_revision
+                )
+
+        # Ordering B uses a distinct application/repository and commits revocation before approval starts.
+        async with factory() as setup:
+            setup.add(
+                Application(
+                    id="app_demo_second",
+                    name="Approval trust race B",
+                    description="old-generation approval rejected after revoke",
+                    workspace_key="approval-trust-race-b",
+                    repository_revision="abc123",
+                    monitoring_enabled=True,
+                    status="degraded",
+                    supported_errors='["NullReferenceError"]',
+                )
+            )
+            await setup.commit()
+            inc2, _, _, candidate2 = await _prepare_proposed_candidate(
+                setup, tmp_path, application_id="app_demo_second"
+            )
+            incident2_id, candidate2_id = inc2.id, candidate2.id
+            repository2_id = inc2.repository_id
+            generation2 = candidate2.repository_trust_generation
+            tested2 = await ManagerAgent(setup).run_testing_stage(incident2_id)
+            assert tested2["all_passed"] is True
+
+        revocation_committed = asyncio.Event()
+
+        async def _revoke_then_signal() -> None:
+            async with factory() as revoker:
+                await ManagerAgent(revoker).revoke_repository(
+                    repository2_id,
+                    expected_generation=generation2,
+                    actor_id="test",
+                    reason="before approval",
+                )
+                revocation_committed.set()
+
+        revoke_task = asyncio.create_task(_revoke_then_signal())
+        await revocation_committed.wait()
+        await revoke_task
+        async with factory() as approver:
+            with pytest.raises(CandidateStaleError):
+                await ManagerAgent(approver).approve_candidate(
+                    incident2_id,
+                    candidate2_id,
+                    candidate2.patch_hash,
+                    candidate2.base_revision,
+                    "approve",
+                    "reviewer_b",
+                    "stale generation",
+                )
+
+        async with factory() as audit:
+            assert (
+                await audit.scalar(select(ApprovalDecision).where(ApprovalDecision.candidate_id == candidate2_id))
+                is None
+            )
+            evidence2 = await audit.scalar(
+                select(ValidationResult).where(ValidationResult.candidate_id == candidate2_id)
+            )
+            assert evidence2 is not None and evidence2.status == "passed"
+            assert evidence2.repository_trust_generation == generation2
+            repository = await audit.get(Repository, repository2_id)
+            assert repository.trust_generation == generation2 + 1
+            stale = await audit.get(PatchCandidate, candidate2_id)
+            assert stale.status == "stale"
+    finally:
+        await engine.dispose()
+
+
+async def test_stale_testing_worker_rejected_after_repository_generation_changes(tmp_path: Path):
+    from app.agents.registry import AgentProtocol, AgentType, get_registry
+    from app.db.models import IncidentEvent, PatchCandidate, RegisteredRevision, Repository, ValidationResult
+    from app.services.blob_store import ContentAddressedBlobStore
+
+    engine, factory = await _make_file_session_factory(tmp_path)
+    registry = get_registry()
+    original_testing = registry.get(AgentType.TESTING)
+    try:
+        async with factory() as setup:
+            setup.add(
+                Application(
+                    id="app_demo",
+                    name="Stale generation worker",
+                    description="old Testing context must not be accepted",
+                    workspace_key="stale-generation-worker",
+                    repository_revision="abc123",
+                    monitoring_enabled=True,
+                    status="healthy",
+                    supported_errors='["NullReferenceError"]',
+                )
+            )
+            await setup.commit()
+            incident, _, _, candidate = await _prepare_proposed_candidate(setup, tmp_path)
+            test_blob_store = ContentAddressedBlobStore(tmp_path / "blobs")
+            incident_id, candidate_id = incident.id, candidate.id
+            repository_id, revision_id = incident.repository_id, incident.revision_id
+            old_generation = candidate.repository_trust_generation
+            old_validation_id = candidate.revision_validation_id
+
+        worker_started = asyncio.Event()
+        release_worker = asyncio.Event()
+
+        class _PausedOldGenerationWorker(AgentProtocol):
+            agent_type = AgentType.TESTING
+            name = "paused_old_generation_testing"
+            owner = "test"
+            responsibility = "test"
+            inputs = []
+            outputs = []
+
+            async def execute(self, inp):
+                assert inp.extra["trust_context"]["repository_trust_generation"] == old_generation
+                assert inp.extra["trust_context"]["revision_validation_id"] == old_validation_id
+                worker_started.set()
+                await release_worker.wait()
+                return await original_testing.execute(inp)
+
+        registry.register(_PausedOldGenerationWorker())
+
+        async def _submit_old_result():
+            async with factory() as manager_session:
+                return await ManagerAgent(manager_session).run_testing_stage(incident_id)
+
+        worker_task = asyncio.create_task(_submit_old_result())
+        await worker_started.wait()
+        async with factory() as lifecycle:
+            trust = ManagerAgent(lifecycle)
+            revoked = await trust.revoke_repository(
+                repository_id, expected_generation=old_generation, actor_id="test", reason="stale worker race"
+            )
+            active = await trust.reactivate_repository(
+                repository_id, expected_generation=revoked.trust_generation, actor_id="test", reason="stale worker race"
+            )
+            fresh_context = await trust.revalidate_revision(
+                revision_id,
+                actor_id="test",
+                reason="new generation validation",
+                blob_store=test_blob_store,
+            )
+        assert active.trust_generation == old_generation + 2
+        assert fresh_context.repository_trust_generation == old_generation + 2
+        assert fresh_context.revision_validation_id != old_validation_id
+        release_worker.set()
+        rejected = await worker_task
+        assert rejected["status"] == "manual_review"
+        assert rejected["all_passed"] is False
+
+        async with factory() as verify:
+            row = await verify.get(RegisteredRevision, revision_id)
+            repo = await verify.get(Repository, repository_id)
+            stale_candidate = await verify.get(PatchCandidate, candidate_id)
+            assert repo.trust_generation == old_generation + 2
+            assert row.active_validation_id == fresh_context.revision_validation_id
+            assert row.validation_epoch == fresh_context.revision_validation_epoch
+            assert stale_candidate.status == "stale"
+            assert (
+                await verify.scalar(select(ValidationResult).where(ValidationResult.candidate_id == candidate_id))
+                is None
+            )
+            audit = await verify.scalar(
+                select(IncidentEvent).where(
+                    IncidentEvent.incident_id == incident_id,
+                    IncidentEvent.event_type == "testing_rejected_revoked",
+                )
+            )
+            assert audit is not None
+            assert audit.run_id == candidate.run_id
+    finally:
+        registry.register(original_testing)
         await engine.dispose()
 
 

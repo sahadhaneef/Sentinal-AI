@@ -83,6 +83,31 @@ class TestsNotPassedError(SentinelError):
         super().__init__("All required checks must pass before approval.")
 
 
+class RepositoryUntrustedError(SentinelError):
+    code = "REPOSITORY_UNTRUSTED"
+    status = 409
+
+
+class TrustGenerationMismatchError(SentinelError):
+    code = "TRUST_GENERATION_MISMATCH"
+    status = 409
+
+
+class RevisionValidationStaleError(SentinelError):
+    code = "REVISION_VALIDATION_STALE"
+    status = 409
+
+
+class EvidenceProvenanceMismatchError(SentinelError):
+    code = "EVIDENCE_PROVENANCE_MISMATCH"
+    status = 409
+
+
+class ControlledApplyDisabledError(SentinelError):
+    code = "CONTROLLED_APPLY_DISABLED"
+    status = 503
+
+
 class UnsupportedFailureError(SentinelError):
     code = "UNSUPPORTED_FAILURE"
     status = 422

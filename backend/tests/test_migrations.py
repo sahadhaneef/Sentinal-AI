@@ -43,7 +43,7 @@ def test_fresh_migration_creates_complete_manager_schema(tmp_path: Path) -> None
         }
         assert names == set(Base.metadata.tables)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("a7c3e91f4b02",)
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("b8d71f60c2a4",)
 
 
 def test_upgrade_from_initial_revision_preserves_existing_rows(tmp_path: Path) -> None:
@@ -72,7 +72,7 @@ def test_upgrade_from_initial_revision_preserves_existing_rows(tmp_path: Path) -
             ("app_preserved",),
         ).fetchone() == ("Existing",)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("a7c3e91f4b02",)
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("b8d71f60c2a4",)
 
 
 def test_upgrade_from_phase5_head_preserves_rows_and_adds_phase6_tables(tmp_path: Path) -> None:
@@ -108,7 +108,7 @@ def test_upgrade_from_phase5_head_preserves_rows_and_adds_phase6_tables(tmp_path
             ("app_p5",),
         ).fetchone() == ("Phase5",)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("a7c3e91f4b02",)
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("b8d71f60c2a4",)
 
 
 def test_direct_phase6_upgrade_adds_safe_lease_and_legacy_candidate_bindings(tmp_path: Path) -> None:
@@ -123,6 +123,12 @@ def test_direct_phase6_upgrade_adds_safe_lease_and_legacy_candidate_bindings(tmp
                 monitoring_enabled, status, supported_errors, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
             ("app_migration", "Migration", "existing", "workspace", "abc123", 1, "healthy", "[]"),
+        )
+        connection.execute(
+            """INSERT INTO repositories (
+                id, application_id, slug, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
+            ("repo_legacy", "app_migration", "legacy", "active"),
         )
         connection.execute(
             """INSERT INTO incidents (
@@ -170,16 +176,23 @@ def test_direct_phase6_upgrade_adds_safe_lease_and_legacy_candidate_bindings(tmp
             ),
         )
         connection.commit()
-    upgraded = _upgrade(database, "a7c3e91f4b02")
+    upgraded = _upgrade(database, "head")
     assert upgraded.returncode == 0, upgraded.stdout + upgraded.stderr
 
     with sqlite3.connect(database) as connection:
         connection.execute("PRAGMA foreign_keys=ON")
         job_columns = {row[1]: row for row in connection.execute("PRAGMA table_info(workflow_jobs)")}
         candidate_columns = {row[1] for row in connection.execute("PRAGMA table_info(patch_candidates)")}
+        repository_columns = {row[1] for row in connection.execute("PRAGMA table_info(repositories)")}
+        validation_columns = {row[1] for row in connection.execute("PRAGMA table_info(validation_results)")}
         assert job_columns["lease_generation"][3] == 1
         assert job_columns["lease_generation"][4] == "'0'"
         assert {"revision_id", "snapshot_id"} <= candidate_columns
+        assert {"trust_status", "trust_generation"} <= repository_columns
+        assert {"testing_run_id", "repository_trust_generation", "revision_validation_id"} <= validation_columns
+        assert connection.execute(
+            "SELECT trust_status, trust_generation FROM repositories WHERE id = 'repo_legacy'"
+        ).fetchone() == ("untrusted", None)
         assert connection.execute(
             "SELECT lease_generation FROM workflow_jobs WHERE id = 'job_migration'"
         ).fetchone() == (0,)
@@ -189,6 +202,10 @@ def test_direct_phase6_upgrade_adds_safe_lease_and_legacy_candidate_bindings(tmp
         assert connection.execute("SELECT status FROM patch_candidates WHERE id = 'cand_migration'").fetchone() == (
             "proposed",
         )
+        assert connection.execute(
+            "SELECT repository_trust_generation, revision_validation_id FROM patch_candidates "
+            "WHERE id = 'cand_migration'"
+        ).fetchone() == (None, None)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("a7c3e91f4b02",)
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("b8d71f60c2a4",)

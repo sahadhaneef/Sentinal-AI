@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import uuid
 
 import pytest
@@ -11,9 +12,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_session_token
-from app.db.models import Incident, IncidentEvent, PatchCandidate, ValidationResult
+from app.db.models import Incident, IncidentEvent, PatchCandidate, RegisteredRevision, ValidationResult
 from app.db.session import get_db
+from app.diagnosis.repository import ManagerDiagnosisStore
 from app.main import app
+from app.services.blob_store import ContentAddressedBlobStore
 from app.services.manager import ManagerAgent
 
 pytestmark = pytest.mark.asyncio
@@ -41,6 +44,23 @@ async def _seed_validated_candidate(client: AsyncClient, db_session: AsyncSessio
         },
     )
     incident_id = created.json()["data"]["id"]
+    with tempfile.TemporaryDirectory() as blob_root:
+        store = ManagerDiagnosisStore(db_session, ContentAddressedBlobStore(blob_root))
+        repository = await ManagerAgent(db_session).register_repository(
+            application_id="app_demo", slug=f"approval-{uuid.uuid4().hex[:8]}"
+        )
+        revision = await ManagerAgent(db_session).register_immutable_revision(
+            application_id="app_demo",
+            repository_id=repository.id,
+            repository_revision="abc123",
+            files={"src/example.py": b"old\n"},
+            blob_store=store.blob_store,
+        )
+    registered_revision = await db_session.get(RegisteredRevision, revision.revision_id)
+    incident = await db_session.get(Incident, incident_id)
+    incident.repository_id = repository.id
+    incident.revision_id = revision.revision_id
+    incident.snapshot_id = revision.snapshot_id
     manager = ManagerAgent(db_session)
     run = await manager.start_run(incident_id, "test_setup")
     incident = await db_session.get(Incident, incident_id)
@@ -53,6 +73,13 @@ async def _seed_validated_candidate(client: AsyncClient, db_session: AsyncSessio
         run_id=run.id,
         version=1,
         base_revision="abc123",
+        revision_id=revision.revision_id,
+        snapshot_id=revision.snapshot_id,
+        repository_id=repository.id,
+        repository_trust_generation=1,
+        revision_validation_id=registered_revision.active_validation_id,
+        revision_validation_epoch=registered_revision.validation_epoch,
+        testing_run_id=f"test_{uuid.uuid4().hex[:12]}",
         patch_hash="sha256:" + "a" * 64,
         diff_content="--- a/src/example.py\n+++ b/src/example.py\n@@ -1 +1 @@\n-old\n+new\n",
         changed_files_json='["src/example.py"]',
@@ -63,6 +90,16 @@ async def _seed_validated_candidate(client: AsyncClient, db_session: AsyncSessio
     db_session.add(
         ValidationResult(
             candidate_id=candidate.id,
+            testing_run_id=candidate.testing_run_id,
+            workflow_run_id=run.id,
+            repository_id=repository.id,
+            repository_trust_generation=1,
+            revision_id=revision.revision_id,
+            snapshot_id=revision.snapshot_id,
+            revision_validation_id=registered_revision.active_validation_id,
+            revision_validation_epoch=registered_revision.validation_epoch,
+            testing_attempt_number=1,
+            is_final_attempt=True,
             patch_hash=candidate.patch_hash,
             status="passed",
             checks_json=json.dumps([{"name": "fixture", "status": "passed", "exit_code": 0}]),
@@ -428,8 +465,11 @@ async def test_stale_candidate_rejected(client: AsyncClient):
     assert r.status_code in (404, 409)
 
 
-async def test_cannot_apply_before_approval(client: AsyncClient, db_session: AsyncSession):
+async def test_cannot_apply_before_approval(client: AsyncClient, db_session: AsyncSession, monkeypatch):
     """Direct patch application before approval is blocked with 409 APPROVAL_REQUIRED."""
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "controlled_apply_enabled", True)
     inc_id, seeded = await _seed_validated_candidate(client, db_session)
     # Applying is a separately authorized capability from patch approval.
     client.cookies.set("sentinel_session", create_session_token("operator1", role="operator"))
@@ -448,7 +488,10 @@ async def test_cannot_apply_before_approval(client: AsyncClient, db_session: Asy
     assert r.json()["error"]["code"] == "APPROVAL_REQUIRED"
 
 
-async def test_patch_reviewer_lacks_apply_permission(client: AsyncClient, db_session: AsyncSession):
+async def test_patch_reviewer_lacks_apply_permission(client: AsyncClient, db_session: AsyncSession, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "controlled_apply_enabled", True)
     inc_id, seeded = await _seed_validated_candidate(client, db_session)
     client.cookies.set("sentinel_session", create_session_token("reviewer_only", role="reviewer"))
     response = await client.post(
@@ -460,3 +503,22 @@ async def test_patch_reviewer_lacks_apply_permission(client: AsyncClient, db_ses
         },
     )
     assert response.status_code == 403
+
+
+async def test_controlled_apply_backend_gate_denies_admin_and_service_by_default(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch
+):
+    from app.core.config import get_settings
+    from app.core.errors import ControlledApplyDisabledError
+
+    monkeypatch.setattr(get_settings(), "controlled_apply_enabled", False)
+    client.cookies.set("sentinel_session", create_session_token("admin1", role="admin"))
+    response = await client.post(
+        "/api/v1/incidents/not-found/apply",
+        json={"candidate_id": "candidate-1", "patch_hash": "a" * 64, "base_revision": "abc123"},
+    )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "CONTROLLED_APPLY_DISABLED"
+
+    with pytest.raises(ControlledApplyDisabledError):
+        await ManagerAgent(db_session).apply_approved_patch("not-found", "candidate-1", "a" * 64, "abc123")

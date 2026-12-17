@@ -45,6 +45,7 @@ from app.diagnosis.worker import (
 from app.services.blob_store import ContentAddressedBlobStore
 from app.services.diagnosis_supervisor import DiagnosisSupervisor
 from app.services.manager import ManagerAgent
+from app.trust.contracts import TrustContextDTO
 
 pytestmark = pytest.mark.asyncio
 
@@ -79,6 +80,18 @@ class _Worker:
                 application_id=admission.application_id,
                 repository_revision=admission.repository_revision,
                 snapshot_id=admission.snapshot_id,
+                invocation_id=admission.invocation_id,
+                execution_id=admission.execution_id,
+                trust_context=TrustContextDTO(
+                    application_id=admission.application_id,
+                    repository_id=admission.repository_id,
+                    repository_trust_generation=admission.repository_trust_generation,
+                    revision_id=admission.revision_id,
+                    repository_revision=admission.repository_revision,
+                    snapshot_id=admission.snapshot_id,
+                    revision_validation_id=admission.revision_validation_id,
+                    revision_validation_epoch=admission.revision_validation_epoch,
+                ),
                 failure_kind=DiagnosisFailureKind.NETWORK,
                 error_code="TEMPORARY_NETWORK",
                 error_message="temporary failure",
@@ -126,6 +139,18 @@ class _Worker:
             application_id=context.application_id,
             repository_revision=context.repository_revision,
             snapshot_id=admission.snapshot_id,
+            invocation_id=admission.invocation_id,
+            execution_id=admission.execution_id,
+            trust_context=TrustContextDTO(
+                application_id=admission.application_id,
+                repository_id=admission.repository_id,
+                repository_trust_generation=admission.repository_trust_generation,
+                revision_id=admission.revision_id,
+                repository_revision=admission.repository_revision,
+                snapshot_id=admission.snapshot_id,
+                revision_validation_id=admission.revision_validation_id,
+                revision_validation_epoch=admission.revision_validation_epoch,
+            ),
             hypothesis="The test worker found the registered function.",
             confidence_label="high",
             uncertainty="Test fixture.",
@@ -179,14 +204,15 @@ async def _registered_incident(
         await session.commit()
     blob_store = ContentAddressedBlobStore(tmp_path / "blobs")
     store = ManagerDiagnosisStore(session, blob_store)
-    repository = await store.register_repository(application_id=application_id, slug="test-repo")
-    revision = await store.register_immutable_revision(
+    manager = ManagerAgent(session)
+    repository = await manager.register_repository(application_id=application_id, slug="test-repo")
+    revision = await manager.register_immutable_revision(
         application_id=application_id,
         repository_id=repository.id,
         repository_revision="a" * 40,
         files={"src/example.py": b"def example():\n    return 1\n"},
+        blob_store=store.blob_store,
     )
-    manager = ManagerAgent(session)
     incident, _ = await manager.create_or_deduplicate_incident(
         application_id=application_id,
         source_event_id=f"evt_{uuid.uuid4().hex[:8]}",
@@ -571,6 +597,199 @@ async def test_diagnosis_acceptance_fence_rejects_late_result_with_audit(
     assert run.state == "diagnosing"
     assert refreshed_incident.status == "diagnosing"
     assert event is not None and "lease_generation" in event.payload_json
+
+
+async def test_diagnosis_result_with_mismatched_trust_generation_is_not_accepted(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    incident_id = incident.id
+    run_id = incident.active_run_id
+
+    class StaleTrustGenerationWorker(_Worker):
+        async def diagnose(self, admission, readers, context, *, request_timeout_seconds=None):
+            outcome = await super().diagnose(
+                admission, readers, context, request_timeout_seconds=request_timeout_seconds
+            )
+            assert outcome.trust_context.repository_trust_generation == admission.repository_trust_generation
+            return outcome.model_copy(
+                update={
+                    "trust_context": outcome.trust_context.model_copy(
+                        update={
+                            "repository_trust_generation": admission.repository_trust_generation + 1,
+                        }
+                    )
+                }
+            )
+
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident_id,
+        worker=StaleTrustGenerationWorker(),
+    )
+
+    assert result["status"] == "rejected"
+    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident_id)) is None
+    assert await db_session.scalar(select(DiagnosisProvenance).where(DiagnosisProvenance.run_id == run_id)) is None
+    invocation = await db_session.scalar(select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == run_id))
+    assert invocation is not None and invocation.status == "failed"
+    assert invocation.accepted_diagnosis_id is None
+
+
+async def test_diagnosis_result_with_mismatched_validation_id_is_not_accepted(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    incident_id = incident.id
+    run_id = incident.active_run_id
+
+    class IncorrectValidationIdWorker(_Worker):
+        async def diagnose(self, admission, readers, context, *, request_timeout_seconds=None):
+            outcome = await super().diagnose(
+                admission, readers, context, request_timeout_seconds=request_timeout_seconds
+            )
+            assert outcome.trust_context.revision_validation_id == admission.revision_validation_id
+            return outcome.model_copy(
+                update={
+                    "trust_context": outcome.trust_context.model_copy(
+                        update={"revision_validation_id": "incorrect_validation_id"}
+                    )
+                }
+            )
+
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident_id,
+        worker=IncorrectValidationIdWorker(),
+    )
+
+    assert result["status"] == "rejected"
+    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident_id)) is None
+    assert await db_session.scalar(select(DiagnosisProvenance).where(DiagnosisProvenance.run_id == run_id)) is None
+    invocation = await db_session.scalar(select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == run_id))
+    assert invocation is not None and invocation.status == "failed"
+    assert invocation.accepted_diagnosis_id is None
+
+
+async def test_diagnosis_result_with_mismatched_validation_epoch_is_not_accepted(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    incident_id = incident.id
+    run_id = incident.active_run_id
+
+    class IncorrectValidationEpochWorker(_Worker):
+        async def diagnose(self, admission, readers, context, *, request_timeout_seconds=None):
+            outcome = await super().diagnose(
+                admission, readers, context, request_timeout_seconds=request_timeout_seconds
+            )
+            assert outcome.trust_context.revision_validation_epoch == admission.revision_validation_epoch
+            return outcome.model_copy(
+                update={
+                    "trust_context": outcome.trust_context.model_copy(
+                        update={"revision_validation_epoch": admission.revision_validation_epoch + 1}
+                    )
+                }
+            )
+
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident_id,
+        worker=IncorrectValidationEpochWorker(),
+    )
+
+    assert result["status"] == "rejected"
+    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident_id)) is None
+    assert await db_session.scalar(select(DiagnosisProvenance).where(DiagnosisProvenance.run_id == run_id)) is None
+    invocation = await db_session.scalar(select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == run_id))
+    assert invocation is not None and invocation.status == "failed"
+    assert invocation.accepted_diagnosis_id is None
+
+
+async def test_diagnosis_result_with_mismatched_snapshot_id_is_not_accepted(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    incident_id = incident.id
+    run_id = incident.active_run_id
+
+    class IncorrectSnapshotIdWorker(_Worker):
+        async def diagnose(self, admission, readers, context, *, request_timeout_seconds=None):
+            outcome = await super().diagnose(
+                admission, readers, context, request_timeout_seconds=request_timeout_seconds
+            )
+            assert outcome.trust_context.snapshot_id == admission.snapshot_id
+            return outcome.model_copy(
+                update={
+                    "trust_context": outcome.trust_context.model_copy(update={"snapshot_id": "incorrect_snapshot_id"})
+                }
+            )
+
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident_id,
+        worker=IncorrectSnapshotIdWorker(),
+    )
+
+    assert result["status"] == "rejected"
+    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident_id)) is None
+    assert await db_session.scalar(select(DiagnosisProvenance).where(DiagnosisProvenance.run_id == run_id)) is None
+    invocation = await db_session.scalar(select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == run_id))
+    assert invocation is not None and invocation.status == "failed"
+    assert invocation.accepted_diagnosis_id is None
+
+
+async def test_diagnosis_result_with_mismatched_invocation_id_is_not_accepted(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    incident_id = incident.id
+    run_id = incident.active_run_id
+
+    class IncorrectInvocationIdWorker(_Worker):
+        async def diagnose(self, admission, readers, context, *, request_timeout_seconds=None):
+            outcome = await super().diagnose(
+                admission, readers, context, request_timeout_seconds=request_timeout_seconds
+            )
+            assert outcome.invocation_id == admission.invocation_id
+            return outcome.model_copy(update={"invocation_id": "incorrect_invocation_id"})
+
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident_id,
+        worker=IncorrectInvocationIdWorker(),
+    )
+
+    assert result["status"] == "rejected"
+    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident_id)) is None
+    assert await db_session.scalar(select(DiagnosisProvenance).where(DiagnosisProvenance.run_id == run_id)) is None
+    invocation = await db_session.scalar(select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == run_id))
+    assert invocation is not None and invocation.status == "failed"
+    assert invocation.accepted_diagnosis_id is None
+
+
+async def test_diagnosis_result_with_mismatched_workflow_run_id_is_not_accepted(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    incident_id = incident.id
+    run_id = incident.active_run_id
+
+    class IncorrectWorkflowRunIdWorker(_Worker):
+        async def diagnose(self, admission, readers, context, *, request_timeout_seconds=None):
+            outcome = await super().diagnose(
+                admission, readers, context, request_timeout_seconds=request_timeout_seconds
+            )
+            # TrustedDiagnosisOutcome calls this workflow run identifier `run_id`.
+            assert outcome.run_id == admission.run_id
+            return outcome.model_copy(update={"run_id": "incorrect_workflow_run_id"})
+
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident_id,
+        worker=IncorrectWorkflowRunIdWorker(),
+    )
+
+    assert result["status"] == "rejected"
+    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident_id)) is None
+    assert await db_session.scalar(select(DiagnosisProvenance).where(DiagnosisProvenance.run_id == run_id)) is None
+    invocation = await db_session.scalar(select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == run_id))
+    assert invocation is not None and invocation.status == "failed"
+    assert invocation.accepted_diagnosis_id is None
 
 
 async def test_deadline_expiry_during_reader_preparation_is_timed_out(

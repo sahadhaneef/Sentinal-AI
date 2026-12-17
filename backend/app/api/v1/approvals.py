@@ -8,6 +8,8 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ...core.config import get_settings
+from ...core.errors import ControlledApplyDisabledError
 from ...core.security import check_idempotency, record_idempotency, require_permission, verify_csrf
 from ...db.session import get_db
 from ...schemas.common import (
@@ -82,6 +84,8 @@ async def apply_patch(
     """Controlled application of an approved patch to the demo workspace only."""
     verify_csrf(request)
     actor = require_permission(request, "patch:apply").actor_id
+    if not get_settings().controlled_apply_enabled:
+        raise ControlledApplyDisabledError("Controlled Apply is disabled by backend configuration.")
     request_id = getattr(request.state, "request_id", "")
     idempotency_key = request.headers.get("Idempotency-Key") or request.headers.get("X-Idempotency-Key")
 
