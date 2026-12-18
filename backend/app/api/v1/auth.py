@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+import hmac
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
@@ -23,7 +23,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=50)
-    role: Literal["reviewer", "admin", "operator", "viewer"] = "reviewer"
+    password: str = Field(min_length=1, max_length=256)
 
 
 class ActorOut(BaseModel):
@@ -40,7 +40,26 @@ async def login(body: LoginRequest, request: Request, response: Response):
     request_id = getattr(request.state, "request_id", "")
 
     actor_id = body.username.strip()
-    session_token = create_session_token(actor_id, role=body.role)
+    accounts = (
+        (settings.reviewer_username, settings.reviewer_password, "reviewer"),
+        (settings.operator_username, settings.operator_password, "operator"),
+        (settings.admin_username, settings.admin_password, "admin"),
+    )
+    account = next(
+        (
+            (username, role)
+            for username, password, role in accounts
+            if username
+            and password
+            and hmac.compare_digest(username.encode("utf-8"), actor_id.encode("utf-8"))
+            and hmac.compare_digest(password.encode("utf-8"), body.password.encode("utf-8"))
+        ),
+        None,
+    )
+    if account is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password.")
+    actor_id, role = account
+    session_token = create_session_token(actor_id, role=role)
     csrf_token = create_csrf_token()
 
     response.set_cookie(
@@ -62,8 +81,8 @@ async def login(body: LoginRequest, request: Request, response: Response):
         data=ActorOut(
             actor_id=actor_id,
             authenticated=True,
-            role=body.role,
-            permissions=sorted(ROLE_PERMISSIONS[body.role]),
+            role=role,
+            permissions=sorted(ROLE_PERMISSIONS[role]),
         ),
         meta=Meta(request_id=request_id),
     )

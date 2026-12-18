@@ -9,7 +9,7 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.errors import NotFoundError
-from ...core.security import get_current_actor, require_actor, verify_csrf
+from ...core.security import get_current_actor, require_actor, require_permission, verify_csrf
 from ...db.models import (
     ApplicationAttempt,
     ApprovalDecision,
@@ -489,7 +489,7 @@ async def get_incident_events(incident_id: str, request: Request, db: AsyncSessi
 @router.post("/incidents/{incident_id}/runs", response_model=ApiResponse[dict])
 async def start_run(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     verify_csrf(request)
-    actor = require_actor(request)
+    actor = require_permission(request, "workflow:run").actor_id
     request_id = getattr(request.state, "request_id", "")
     idempotency_key = request.headers.get("Idempotency-Key") or request.headers.get("X-Idempotency-Key")
     manager = ManagerAgent(db)
@@ -527,7 +527,7 @@ async def list_runs(incident_id: str, request: Request, db: AsyncSession = Depen
 async def trigger_diagnosis(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Trigger the diagnosis stage for an incident."""
     verify_csrf(request)
-    require_actor(request)
+    require_permission(request, "workflow:run")
     request_id = getattr(request.state, "request_id", "")
     manager = ManagerAgent(db)
     result = await manager.run_diagnosis_stage(incident_id)
@@ -538,7 +538,7 @@ async def trigger_diagnosis(incident_id: str, request: Request, db: AsyncSession
 async def trigger_repair(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Trigger the repair stage for an incident."""
     verify_csrf(request)
-    require_actor(request)
+    require_permission(request, "workflow:run")
     request_id = getattr(request.state, "request_id", "")
     manager = ManagerAgent(db)
     result = await manager.run_repair_stage(incident_id)
@@ -593,7 +593,7 @@ async def review_diagnosis(
 async def trigger_testing(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Trigger the testing stage for an incident."""
     verify_csrf(request)
-    require_actor(request)
+    require_permission(request, "workflow:run")
     request_id = getattr(request.state, "request_id", "")
     manager = ManagerAgent(db)
     result = await manager.run_testing_stage(incident_id)
@@ -604,7 +604,7 @@ async def trigger_testing(incident_id: str, request: Request, db: AsyncSession =
 async def run_full_workflow(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Run the full automated workflow (diagnose -> repair -> test) for an incident."""
     verify_csrf(request)
-    actor = require_actor(request)
+    actor = require_permission(request, "workflow:run").actor_id
     request_id = getattr(request.state, "request_id", "")
     manager = ManagerAgent(db)
 
@@ -628,7 +628,7 @@ async def run_full_workflow(incident_id: str, request: Request, db: AsyncSession
 async def cancel_workflow(incident_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Cancel an active workflow run and any queued/running dispatcher jobs."""
     verify_csrf(request)
-    actor = require_actor(request)
+    actor = require_permission(request, "workflow:run").actor_id
     request_id = getattr(request.state, "request_id", "")
     from ...workers.dispatcher import get_dispatcher
 

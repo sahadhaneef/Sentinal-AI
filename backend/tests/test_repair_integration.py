@@ -22,6 +22,8 @@ from app.db.models import (
     Artifact,
     Base,
     Diagnosis,
+    DiagnosisInvocation,
+    DiagnosisProvenance,
     Incident,
     IncidentEvent,
     IncidentRun,
@@ -86,6 +88,11 @@ async def db_engine(tmp_path):
     try:
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine)() as session:
+            session.add(
+                Application(id="app_demo", name="Repair demo", workspace_key="demo", repository_revision=REVISION)
+            )
+            await session.commit()
         yield engine
     finally:
         await engine.dispose()
@@ -153,6 +160,39 @@ async def repair_case(client, db_session, monkeypatch, tmp_path):
         evidence_json=json.dumps(evidence),
     )
     db_session.add(diagnosis)
+    await db_session.flush()
+    binding = dict(
+        execution_id="repair-fixture-diagnosis",
+        run_id=run.id,
+        incident_id=incident.id,
+        application_id=incident.application_id,
+        repository_id=registered.repository_id,
+        revision_id=registered.revision_id,
+        repository_revision=REVISION,
+        snapshot_id=registered.snapshot_id,
+    )
+    invocation = DiagnosisInvocation(
+        **binding,
+        attempt_number=1,
+        idempotency_key="repair-fixture-diagnosis",
+        worker_kind="offline-fixture",
+        status="accepted",
+        deadline_at=datetime.now(UTC) + timedelta(minutes=1),
+        accepted_diagnosis_id=diagnosis.id,
+    )
+    db_session.add(invocation)
+    await db_session.flush()
+    diagnosis.invocation_id = invocation.invocation_id
+    db_session.add(
+        DiagnosisProvenance(
+            **binding,
+            diagnosis_id=diagnosis.id,
+            invocation_id=invocation.invocation_id,
+            manifest_artifact_id=registered.manifest_artifact_id,
+            manifest_sha256=registered.manifest_sha256,
+            result_sha256=diagnosis.result_sha256,
+        )
+    )
     await db_session.commit()
     await manager.review_diagnosis(
         incident_id=incident.id,
@@ -211,6 +251,16 @@ async def test_policy_denial_fails_closed(repair_case, db_session, allowed):
     assert await db_session.scalar(select(PatchCandidate)) is None
 
 
+async def test_builtin_repair_stub_cannot_advance_trusted_diagnosis(repair_case, db_session):
+    from app.agents.registry import RepairAgentStub
+
+    manager, registry, incident, _, _ = repair_case
+    registry.register(RepairAgentStub())
+    outcome = await manager.run_repair_stage(incident.id)
+    assert outcome["status"] == "manual_review"
+    assert await db_session.scalar(select(PatchCandidate)) is None
+
+
 async def test_inconsistent_source_metadata_is_rejected(repair_case, db_session):
     manager, _, incident, _, provider = repair_case
     source = await db_session.scalar(select(Artifact).where(Artifact.kind == "source_file"))
@@ -222,12 +272,17 @@ async def test_inconsistent_source_metadata_is_rejected(repair_case, db_session)
     assert await db_session.scalar(select(PatchCandidate)) is None
 
 
+async def _set_apply_state(session, incident, candidate):
+    run = await session.get(IncidentRun, incident.active_run_id)
+    incident.status = incident.current_stage = run.state = candidate.status = "approved"
+    await session.commit()
+
+
 async def test_verified_candidate_cannot_reach_legacy_apply(repair_case, db_session):
     manager, _, incident, _, _ = repair_case
     result = await manager.run_repair_stage(incident.id)
     candidate = await db_session.get(PatchCandidate, result["candidate_id"])
-    incident.status = "approved"
-    await db_session.commit()
+    await _set_apply_state(db_session, incident, candidate)
     with pytest.raises(ConflictError, match="Controlled Apply"):
         await manager.apply_approved_patch(incident.id, candidate.id, candidate.patch_hash, REVISION)
 
@@ -281,9 +336,7 @@ async def test_repair_candidate_provenance_fails_closed(repair_case, db_session,
         assert "provenance" in outcome["error"]
         assert await db_session.scalar(select(ValidationResult)) is None
     else:
-        incident.status = "approved"
-        candidate.status = "approved"
-        await db_session.commit()
+        await _set_apply_state(db_session, incident, candidate)
         with pytest.raises(ConflictError, match="provenance"):
             await manager.apply_approved_patch(incident.id, candidate.id, candidate.patch_hash, REVISION)
 
@@ -337,8 +390,9 @@ async def test_result_rejected_when_registered_revision_changes_during_inference
             return result
 
     registry.register(RegisteredRepairAgent(RevokingProvider(provider.session), agent.snapshot_policy))
-    with pytest.raises(ConflictError, match="stale"):
-        await manager.run_repair_stage(incident.id)
+    outcome = await manager.run_repair_stage(incident.id)
+    assert outcome["status"] == "manual_review"
+    assert "revoked" in outcome["error"]
     assert await db_session.scalar(select(PatchCandidate)) is None
 
 
@@ -355,7 +409,7 @@ async def test_result_rejected_after_run_cancellation(repair_case, db_session):
             return result
 
     registry.register(RegisteredRepairAgent(CancellingProvider(db_session), agent.snapshot_policy))
-    with pytest.raises(ConflictError, match="stale"):
+    with pytest.raises(ConflictError, match="cancelled"):
         await manager.run_repair_stage(incident.id)
     assert await db_session.scalar(select(PatchCandidate)) is None
 
@@ -592,6 +646,7 @@ async def test_repair_cannot_downgrade_to_artifactless_legacy_approval(repair_ca
         app = await writer.get(Application, current.application_id)
         app.repository_revision = REVISION
         current.repository_id = current.revision_id = current.snapshot_id = None
+        candidate.revision_id = candidate.snapshot_id = None
         legacy_hash = compute_patch_hash(candidate.diff_content)
         candidate.patch_hash = validation.patch_hash = legacy_hash
         candidate.diff_artifact_id = None

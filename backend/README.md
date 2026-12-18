@@ -83,7 +83,7 @@ backend/
 ## 3. Quick Start (Windows PowerShell)
 
 ### Prerequisites
-- Python 3.12+ (tested on Python 3.13)
+- Python 3.12 (shared Manager/Diagnosis integration target)
 - PowerShell 5.1+ or PowerShell Core
 
 ### 1. Installation
@@ -93,7 +93,7 @@ backend/
 cd "backend"
 
 # Install required packages
-pip install fastapi uvicorn sqlalchemy aiosqlite pydantic pydantic-settings python-multipart python-dotenv httpx pytest pytest-asyncio greenlet ruff
+pip install '.[dev]'
 ```
 
 ### 2. Configure Environment & Migrations

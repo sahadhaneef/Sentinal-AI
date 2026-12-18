@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,6 +35,7 @@ from app.diagnosis.repository import ManagerDiagnosisStore
 from app.diagnosis.worker import (
     DiagnosisFailureKind,
     DiagnosisReadersBundle,
+    RegisteredDiagnosisAgent,
     TrustedDiagnosisContext,
     TrustedDiagnosisOutcome,
 )
@@ -51,14 +53,20 @@ class _Worker:
         self.failures = failures
         self.calls = 0
         self.supervisor = supervisor
+        self.session_to_check = None
 
     async def diagnose(
         self,
         admission,
         readers: DiagnosisReadersBundle,
         context: TrustedDiagnosisContext,
+        *,
+        request_timeout_seconds: float | None = None,
     ) -> TrustedDiagnosisOutcome:
         self.calls += 1
+        if self.session_to_check is not None:
+            assert not self.session_to_check.in_transaction()
+            assert self.session_to_check.sync_session.get_transaction() is None
         if self.supervisor is not None:
             await self.supervisor.cancel_run_invocations(admission.run_id, "test stale fence")
         if self.calls <= self.failures:
@@ -135,18 +143,37 @@ class _Worker:
 async def _registered_incident(
     session: AsyncSession,
     tmp_path: Path,
+    *,
+    application_id: str | None = None,
+    start_run: bool = True,
 ) -> tuple[Incident, str, ManagerDiagnosisStore, ContentAddressedBlobStore]:
-    application_id = f"app_{uuid.uuid4().hex[:10]}"
-    session.add(
-        Application(
-            id=application_id,
-            name="Phase 6 test",
-            description="",
-            workspace_key="test",
-            repository_revision="a" * 40,
+    if application_id is None:
+        application_id = f"app_{uuid.uuid4().hex[:10]}"
+        session.add(
+            Application(
+                id=application_id,
+                name="Phase 6 test",
+                description="",
+                workspace_key="test",
+                repository_revision="a" * 40,
+            )
         )
-    )
-    await session.commit()
+        await session.commit()
+    else:
+        app = await session.get(Application, application_id)
+        if app is None:
+            session.add(
+                Application(
+                    id=application_id,
+                    name="Phase 6 test",
+                    description="",
+                    workspace_key="test",
+                    repository_revision="a" * 40,
+                )
+            )
+        else:
+            app.repository_revision = "a" * 40
+        await session.commit()
     blob_store = ContentAddressedBlobStore(tmp_path / "blobs")
     store = ManagerDiagnosisStore(session, blob_store)
     repository = await store.register_repository(application_id=application_id, slug="test-repo")
@@ -170,7 +197,8 @@ async def _registered_incident(
         revision_id=revision.revision_id,
         snapshot_id=revision.snapshot_id,
     )
-    await manager.start_run(incident.id, "test")
+    if start_run:
+        await manager.start_run(incident.id, "test")
     return incident, revision.revision_id, store, blob_store
 
 
@@ -211,6 +239,7 @@ async def test_successful_worker_result_is_atomically_accepted_with_provenance(
 ) -> None:
     incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
     worker = _Worker()
+    worker.session_to_check = db_session
     result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
         incident_id=incident.id,
         worker=worker,
@@ -285,6 +314,146 @@ async def test_transient_failure_retries_once_with_new_fenced_invocation(
     assert worker.calls == 2
     assert {item.attempt_number for item in invocations} == {1, 2}
     assert {item.status for item in invocations} == {"failed", "accepted"}
+
+
+async def test_retry_keeps_original_stage_deadline(
+    db_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    monkeypatch.setattr(
+        "app.services.diagnosis_supervisor.get_settings",
+        lambda: type("Settings", (), {"diagnosis_stage_timeout_seconds": 5, "diagnosis_llm_timeout_seconds": 30.0})(),
+    )
+    worker = _Worker(failures=1)
+    deadlines = []
+    original = worker.diagnose
+
+    async def record_deadline(admission, readers, context, *, request_timeout_seconds=None):
+        deadlines.append(admission.deadline_at)
+        return await original(admission, readers, context, request_timeout_seconds=request_timeout_seconds)
+
+    worker.diagnose = record_deadline
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident.id,
+        worker=worker,
+    )
+    assert result["status"] == "awaiting_diagnosis_review"
+    assert len(deadlines) == 2
+    assert deadlines[0] == deadlines[1]
+
+
+async def test_supervisor_propagates_configured_request_timeout_through_registered_agent(
+    db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    monkeypatch.setattr(
+        "app.services.diagnosis_supervisor.get_settings",
+        lambda: type("Settings", (), {"diagnosis_stage_timeout_seconds": 120, "diagnosis_llm_timeout_seconds": 17.5})(),
+    )
+    worker = _Worker()
+    received: list[float | None] = []
+    original = worker.diagnose
+
+    async def captures(admission, readers, context, *, request_timeout_seconds=None):
+        received.append(request_timeout_seconds)
+        return await original(admission, readers, context)
+
+    worker.diagnose = captures
+    registered = RegisteredDiagnosisAgent(worker)
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident.id, worker=registered
+    )
+    assert result["status"] == "awaiting_diagnosis_review"
+    assert received == [17.5]
+
+
+async def test_configured_request_timeout_expires_without_accepting_late_result(
+    db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    monkeypatch.setattr(
+        "app.services.diagnosis_supervisor.get_settings",
+        lambda: type("Settings", (), {"diagnosis_stage_timeout_seconds": 5, "diagnosis_llm_timeout_seconds": 0.01})(),
+    )
+
+    class SlowWorker(_Worker):
+        async def diagnose(self, admission, readers, context, *, request_timeout_seconds=None):
+            await asyncio.sleep(0.1)
+            return await super().diagnose(admission, readers, context, request_timeout_seconds=request_timeout_seconds)
+
+    result = await DiagnosisSupervisor(db_session, blob_store).execute_diagnosis(
+        incident_id=incident.id, worker=RegisteredDiagnosisAgent(SlowWorker())
+    )
+    assert result["status"] == "timed_out"
+    assert await db_session.scalar(select(Diagnosis).where(Diagnosis.incident_id == incident.id)) is None
+
+
+async def test_deadline_expiry_during_reader_preparation_is_timed_out(
+    db_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    monkeypatch.setattr(
+        "app.services.diagnosis_supervisor.get_settings",
+        lambda: type("Settings", (), {"diagnosis_stage_timeout_seconds": 1.0, "diagnosis_llm_timeout_seconds": 30.0})(),
+    )
+    supervisor = DiagnosisSupervisor(db_session, blob_store)
+    preparation_cancelled = asyncio.Event()
+
+    async def slow_prepare(admission):
+        try:
+            await asyncio.sleep(2.0)
+        except asyncio.CancelledError:
+            preparation_cancelled.set()
+            raise
+
+    monkeypatch.setattr(supervisor.store, "build_detached_readers", slow_prepare)
+    result = await supervisor.execute_diagnosis(incident_id=incident.id, worker=_Worker())
+    assert result["status"] == "timed_out"
+    assert preparation_cancelled.is_set()
+    invocation = await db_session.scalar(
+        select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == incident.active_run_id)
+    )
+    assert invocation.status == "timed_out"
+
+
+async def test_cancellation_during_reader_preparation_is_persisted(
+    db_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incident, _, _, blob_store = await _registered_incident(db_session, tmp_path)
+    monkeypatch.setattr(
+        "app.services.diagnosis_supervisor.get_settings",
+        lambda: type("Settings", (), {"diagnosis_stage_timeout_seconds": 5, "diagnosis_llm_timeout_seconds": 30.0})(),
+    )
+    supervisor = DiagnosisSupervisor(db_session, blob_store)
+    preparation_started = asyncio.Event()
+    preparation_cancelled = asyncio.Event()
+
+    async def blocked_prepare(admission):
+        preparation_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            preparation_cancelled.set()
+            raise
+
+    monkeypatch.setattr(supervisor.store, "build_detached_readers", blocked_prepare)
+    task = asyncio.create_task(supervisor.execute_diagnosis(incident_id=incident.id, worker=_Worker()))
+    await preparation_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    invocation = await db_session.scalar(
+        select(DiagnosisInvocation).where(DiagnosisInvocation.run_id == incident.active_run_id)
+    )
+    assert preparation_cancelled.is_set()
+    assert invocation.status == "cancelled" and invocation.cancel_requested
 
 
 async def test_cancelled_worker_cannot_commit_a_stale_result(

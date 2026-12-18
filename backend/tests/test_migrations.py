@@ -42,7 +42,7 @@ def test_fresh_migration_creates_complete_manager_schema(tmp_path: Path) -> None
         }
         assert names == set(Base.metadata.tables)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("69f64c252b64",)
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("a7c3e91f4b02",)
 
 
 def test_upgrade_from_initial_revision_preserves_existing_rows(tmp_path: Path) -> None:
@@ -71,7 +71,7 @@ def test_upgrade_from_initial_revision_preserves_existing_rows(tmp_path: Path) -
             ("app_preserved",),
         ).fetchone() == ("Existing",)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("69f64c252b64",)
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("a7c3e91f4b02",)
 
 
 def test_upgrade_from_phase5_head_preserves_rows_and_adds_phase6_tables(tmp_path: Path) -> None:
@@ -107,4 +107,4 @@ def test_upgrade_from_phase5_head_preserves_rows_and_adds_phase6_tables(tmp_path
             ("app_p5",),
         ).fetchone() == ("Phase5",)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("69f64c252b64",)
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("a7c3e91f4b02",)

@@ -21,6 +21,7 @@ from app.diagnosis.contracts import (
     ScopedSourceFileReadResponse,
     SourceManifest,
     parse_source_manifest,
+    validate_manifest_path,
     verify_artifact_response,
     verify_evidence_citation,
     verify_manifest_request_scope,
@@ -379,3 +380,9 @@ def test_scoped_artifact_read_requires_independent_matching_metadata() -> None:
             metadata,
             response.model_copy(update={"content_bytes": b"x" * len(content)}),
         )
+
+
+@pytest.mark.parametrize("path", ["COM¹.txt", "LPT²", "src/\u0085file.py", "src/\u009f.py"])
+def test_manifest_path_rejects_reserved_and_c1_control_names(path: str):
+    with pytest.raises(ValueError):
+        validate_manifest_path(path)

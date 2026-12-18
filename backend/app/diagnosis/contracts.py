@@ -288,7 +288,7 @@ def validate_manifest_path(value: str) -> str:
         or value != value.strip()
         or "\\" in value
         or "\x00" in value
-        or any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+        or any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
         or unicodedata.normalize("NFC", value) != value
     ):
         raise ValueError("path must be canonical, NFC-normalized POSIX text")

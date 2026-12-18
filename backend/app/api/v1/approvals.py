@@ -1,4 +1,5 @@
 """Approval decision and patch application endpoints."""
+
 from __future__ import annotations
 
 import json
@@ -7,7 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...core.security import check_idempotency, record_idempotency, require_actor, verify_csrf
+from ...core.security import check_idempotency, record_idempotency, require_permission, verify_csrf
 from ...db.session import get_db
 from ...schemas.common import (
     ApiResponse,
@@ -31,7 +32,7 @@ async def make_decision(
 ):
     """Human approval gate ? approve or reject a patch candidate."""
     verify_csrf(request)
-    actor = require_actor(request)
+    actor = require_permission(request, "patch:approve").actor_id
     request_id = getattr(request.state, "request_id", "")
     idempotency_key = request.headers.get("Idempotency-Key") or request.headers.get("X-Idempotency-Key")
 
@@ -80,7 +81,7 @@ async def apply_patch(
 ):
     """Controlled application of an approved patch to the demo workspace only."""
     verify_csrf(request)
-    actor = require_actor(request)
+    actor = require_permission(request, "patch:apply").actor_id
     request_id = getattr(request.state, "request_id", "")
     idempotency_key = request.headers.get("Idempotency-Key") or request.headers.get("X-Idempotency-Key")
 
@@ -100,6 +101,7 @@ async def apply_patch(
     from sqlalchemy import select
 
     from ...db.models import ApplicationAttempt
+
     attempt = await db.scalar(select(ApplicationAttempt).where(ApplicationAttempt.id == result["attempt_id"]))
 
     attempt_out = AttemptOut(
