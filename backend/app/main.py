@@ -32,6 +32,10 @@ async def lifespan(app: FastAPI):
     if configured is not None:
         logger.info("Registered configured real Diagnosis worker", extra={"worker": configured.name})
 
+    from .agents.repair.manager_adapter import configure_repair_from_settings
+
+    configure_repair_from_settings()
+
     # Automatically recover and resume interrupted workflows & stale dispatcher jobs from DB
     from .db.session import get_session_factory
     from .services.manager import ManagerAgent

@@ -273,7 +273,9 @@ async def test_7_successful_validation(client: AsyncClient):
     assert inc_data["status"] in ("awaiting_approval", "diagnosing", "generating_patch", "validating", "manual_review")
 
 
-async def test_8_human_approval(client: AsyncClient, db_session: AsyncSession, tmp_path, monkeypatch):
+async def test_8_human_approval(
+    client: AsyncClient, db_session: AsyncSession, tmp_path, monkeypatch, legacy_repair_adapter
+):
     """Scenario 8: approval succeeds while backend Controlled Apply remains disabled."""
     from app.core.security import create_session_token
 
@@ -311,7 +313,9 @@ async def test_8_human_approval(client: AsyncClient, db_session: AsyncSession, t
     assert r_inc.json()["data"]["status"] == "approved"
 
 
-async def test_9_human_rejection(client: AsyncClient, db_session: AsyncSession, tmp_path, monkeypatch):
+async def test_9_human_rejection(
+    client: AsyncClient, db_session: AsyncSession, tmp_path, monkeypatch, legacy_repair_adapter
+):
     """Scenario 9: Diagnosis -> Review -> Repair -> Testing -> Patch Rejection blocks Apply."""
     from app.core.security import create_session_token
 

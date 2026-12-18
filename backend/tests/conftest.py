@@ -84,3 +84,57 @@ async def client(db_session):
         yield ac
 
     app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def legacy_repair_adapter():
+    """Register a deterministic adapter for tests explicitly exercising legacy workflow."""
+    from app.agents.registry import AgentOutput, AgentProtocol, AgentType, get_registry
+    from app.services.apply import compute_patch_hash
+
+    class LegacyRepairAdapter(AgentProtocol):
+        agent_type = AgentType.REPAIR
+        name = "Offline legacy test adapter"
+        owner = "tests"
+        responsibility = "Produce a legacy candidate for workflow tests"
+        inputs = []
+        outputs = []
+
+        async def execute(self, inp):
+            diff = (
+                "--- a/src/registration.py\n"
+                "+++ b/src/registration.py\n"
+                "@@ -4 +4,2 @@\n"
+                '-    name = payload["profile"]["name"]\n'
+                '+    profile = payload.get("profile") or {}\n'
+                '+    name = profile.get("name", "Guest")\n'
+            )
+            return AgentOutput(
+                success=True,
+                data={
+                    "diff": diff,
+                    **{
+                        key: inp.extra[key]
+                        for key in (
+                            "candidate_id",
+                            "repair_invocation_id",
+                            "incident_id",
+                            "workflow_run_id",
+                            "testing_run_id",
+                            "trust_context",
+                        )
+                    },
+                    "patch_hash": compute_patch_hash(diff),
+                    "changed_files": ["src/registration.py"],
+                    "rationale": "Guard a missing profile in the isolated test workspace.",
+                    "base_revision": inp.repository_revision,
+                },
+            )
+
+    registry = get_registry()
+    original = registry.get(AgentType.REPAIR)
+    registry.register(LegacyRepairAdapter())
+    try:
+        yield
+    finally:
+        registry.register(original)

@@ -15,7 +15,7 @@ from app.services.apply import PatchApplicationService, apply_unified_diff, comp
 
 
 @pytest.fixture
-def controlled_apply_test_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def controlled_apply_test_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy_repair_adapter):
     """Enable Apply only in this test via isolated settings and a temporary workspace."""
     from app.core.config import get_settings
 

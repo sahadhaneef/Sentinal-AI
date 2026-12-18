@@ -7,11 +7,13 @@ import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.agents.registry import AgentType, get_registry
 from app.core.errors import CandidateStaleError, ConflictError
 from app.core.security import check_idempotency, record_idempotency
 from app.db.models import (
@@ -22,10 +24,14 @@ from app.db.models import (
     DiagnosisProvenance,
     DiagnosisReviewDecision,
     Incident,
+    IncidentEvent,
     IncidentRun,
+    PatchCandidate,
+    ValidationResult,
     WorkflowJob,
 )
 from app.db.session import _enable_sqlite_foreign_keys
+from app.services import manager as manager_module
 from app.services.manager import ManagerAgent
 from app.trust.contracts import TrustContextDTO
 from app.workers.dispatcher import WorkflowDispatcher
@@ -271,7 +277,7 @@ async def test_dispatcher_recovers_expired_lease_job(db_session: AsyncSession):
     assert refreshed.status == "completed"
 
 
-async def test_concurrent_approve_and_apply_guards(db_session: AsyncSession, tmp_path):
+async def test_concurrent_approve_and_apply_guards(db_session: AsyncSession, tmp_path, legacy_repair_adapter):
     from app.services.diagnosis_supervisor import DiagnosisSupervisor
 
     from .test_diagnosis_supervisor import _registered_incident, _Worker
@@ -307,6 +313,8 @@ async def test_concurrent_approve_and_apply_guards(db_session: AsyncSession, tmp
     # Second concurrent approval is rejected
     with pytest.raises(ConflictError):
         await manager.approve_candidate(inc_id, cid, cand.patch_hash, cand.base_revision, "approve", "reviewer2", "dup")
+
+    await db_session.refresh(cand)
 
     # Simulate repo revision drift before apply -> CandidateStaleError
     app = await db_session.scalar(select(Application).where(Application.id == "app_demo"))
@@ -471,7 +479,7 @@ async def test_independent_sessions_concurrent_diagnosis_acceptance_and_review(t
         await engine.dispose()
 
 
-async def test_independent_sessions_concurrent_job_claim_and_patch_approval(tmp_path: Path):
+async def test_independent_sessions_concurrent_job_claim_and_patch_approval(tmp_path: Path, legacy_repair_adapter):
     from app.services.diagnosis_supervisor import DiagnosisSupervisor
 
     from .test_diagnosis_supervisor import _registered_incident, _Worker
@@ -591,7 +599,9 @@ async def _prepare_proposed_candidate(session: AsyncSession, tmp_path: Path, *, 
     return inc, reg, mgr, cand
 
 
-async def test_legacy_candidate_remains_auditable_but_cannot_be_approved(db_session: AsyncSession, tmp_path: Path):
+async def test_legacy_candidate_remains_auditable_but_cannot_be_approved(
+    db_session: AsyncSession, tmp_path: Path, legacy_repair_adapter
+):
     from app.core.errors import CandidateStaleError
     from app.db.models import ApprovalDecision, PatchCandidate
 
@@ -630,7 +640,7 @@ async def test_legacy_candidate_remains_auditable_but_cannot_be_approved(db_sess
 
 
 async def test_legacy_passed_validation_remains_auditable_but_cannot_authorize_approval(
-    db_session: AsyncSession, tmp_path: Path
+    db_session: AsyncSession, tmp_path: Path, legacy_repair_adapter
 ):
     from app.core.errors import TestsNotPassedError
     from app.db.models import ApprovalDecision, ValidationResult
@@ -665,6 +675,8 @@ async def test_legacy_passed_validation_remains_auditable_but_cannot_authorize_a
             inc.id, candidate.id, candidate.patch_hash, candidate.base_revision, "approve", "legacy_reviewer", "audit"
         )
 
+    await db_session.refresh(candidate)
+    await db_session.refresh(validation)
     assert (
         await db_session.scalar(select(ApprovalDecision).where(ApprovalDecision.candidate_id == candidate.id)) is None
     )
@@ -673,7 +685,7 @@ async def test_legacy_passed_validation_remains_auditable_but_cannot_authorize_a
 
 
 async def test_legacy_candidate_and_passed_validation_together_cannot_authorize_approval(
-    db_session: AsyncSession, tmp_path: Path
+    db_session: AsyncSession, tmp_path: Path, legacy_repair_adapter
 ):
     from app.core.errors import CandidateStaleError
     from app.db.models import ApprovalDecision, PatchCandidate, ValidationResult
@@ -723,6 +735,14 @@ async def test_legacy_candidate_and_passed_validation_together_cannot_authorize_
 @pytest.mark.parametrize(
     ("field", "incorrect_value", "error_fragment"),
     [
+        ("trust_context.application_id", "incorrect", "trust_context does not match"),
+        ("trust_context.repository_id", "incorrect", "trust_context does not match"),
+        ("trust_context.repository_revision", "incorrect", "trust_context does not match"),
+        ("trust_context.revision_id", "incorrect", "trust_context does not match"),
+        ("trust_context.snapshot_id", "incorrect", "trust_context does not match"),
+        ("trust_context.repository_trust_generation", 999, "trust_context does not match"),
+        ("testing_invocation_id", "incorrect_invocation_id", "testing_invocation_id does not match"),
+        ("incident_id", "incorrect_incident_id", "incident_id does not match"),
         ("trust_context.revision_validation_id", "incorrect_validation_id", "trust_context does not match"),
         ("trust_context.revision_validation_epoch", 999, "trust_context does not match"),
         ("workflow_run_id", "incorrect_workflow_run_id", "workflow_run_id does not match"),
@@ -737,6 +757,7 @@ async def test_testing_result_identity_mismatch_is_not_accepted(
     field: str,
     incorrect_value: str | int,
     error_fragment: str,
+    legacy_repair_adapter,
 ):
     from app.agents.registry import AgentProtocol, AgentType, get_registry
     from app.db.models import AgentExecution, IncidentEvent, ValidationResult
@@ -797,7 +818,9 @@ async def test_testing_result_identity_mismatch_is_not_accepted(
     assert audit is not None and error_fragment in audit.payload_json
 
 
-async def test_valid_current_generation_testing_evidence_is_accepted(db_session: AsyncSession, tmp_path: Path):
+async def test_valid_current_generation_testing_evidence_is_accepted(
+    db_session: AsyncSession, tmp_path: Path, legacy_repair_adapter
+):
     from app.db.models import ValidationResult
 
     inc, _, mgr, candidate = await _prepare_proposed_candidate(db_session, tmp_path)
@@ -946,6 +969,10 @@ async def test_repair_result_with_mismatched_testing_run_id_is_rejected(db_sessi
 @pytest.mark.parametrize(
     ("field", "incorrect_value"),
     [
+        ("application_id", "incorrect"),
+        ("repository_id", "incorrect"),
+        ("revision_id", "incorrect"),
+        ("repository_revision", "incorrect"),
         ("repository_trust_generation", 999),
         ("revision_validation_id", "incorrect_validation_id"),
         ("revision_validation_epoch", 999),
@@ -1064,23 +1091,29 @@ async def _move_incident_to_new_active_run(session: AsyncSession, incident: Inci
     return await ManagerAgent(session).start_run(incident.id, "new_run")
 
 
-async def test_previous_run_candidate_cannot_be_approved_or_applied(db_session: AsyncSession, tmp_path):
+async def test_previous_run_candidate_cannot_be_approved_or_applied(
+    db_session: AsyncSession, tmp_path, legacy_repair_adapter
+):
     from app.db.models import ApprovalDecision, IncidentRun, ValidationResult
 
     inc, _, mgr, candidate = await _prepare_proposed_candidate(db_session, tmp_path)
     await mgr.run_testing_stage(inc.id)
     previous_run = await db_session.get(IncidentRun, candidate.run_id)
-    await _move_incident_to_new_active_run(db_session, inc, previous_run)
+    active_run = await _move_incident_to_new_active_run(db_session, inc, previous_run)
+    inc.status = inc.current_stage = active_run.state = "awaiting_approval"
+    await db_session.commit()
 
     with pytest.raises(CandidateStaleError):
         await mgr.approve_candidate(
             inc.id, candidate.id, candidate.patch_hash, candidate.base_revision, "approve", "reviewer", "old"
         )
 
+    await db_session.refresh(candidate)
+    await db_session.refresh(inc)
+    await db_session.refresh(active_run)
     candidate.status = "approved"
     inc.status = "approved"
     inc.current_stage = "approved"
-    active_run = await db_session.get(IncidentRun, inc.active_run_id)
     active_run.state = "approved"
     db_session.add(
         ApprovalDecision(
@@ -1107,7 +1140,7 @@ async def test_previous_run_candidate_cannot_be_approved_or_applied(db_session: 
         await mgr.apply_approved_patch(inc.id, candidate.id, candidate.patch_hash, candidate.base_revision)
 
 
-async def test_superseded_candidate_cannot_be_approved(db_session: AsyncSession, tmp_path):
+async def test_superseded_candidate_cannot_be_approved(db_session: AsyncSession, tmp_path, legacy_repair_adapter):
     from app.db.models import PatchCandidate
 
     inc, _, mgr, candidate = await _prepare_proposed_candidate(db_session, tmp_path)
@@ -1332,7 +1365,7 @@ async def test_repair_reassignment_from_independent_session_rejects_late_result(
 
 
 async def test_revision_revoked_during_testing_preserves_audit_and_marks_stale(
-    db_session: AsyncSession, db_engine, tmp_path
+    db_session: AsyncSession, db_engine, tmp_path, legacy_repair_adapter
 ):
     from app.agents.registry import AgentProtocol, AgentType, get_registry
     from app.db.models import Incident, IncidentEvent, PatchCandidate, RegisteredRevision, ValidationResult
@@ -1383,7 +1416,9 @@ async def test_revision_revoked_during_testing_preserves_audit_and_marks_stale(
         registry.register(orig_testing)
 
 
-async def test_revision_revoked_after_testing_before_approval(db_session: AsyncSession, tmp_path):
+async def test_revision_revoked_after_testing_before_approval(
+    db_session: AsyncSession, tmp_path, legacy_repair_adapter
+):
     from app.db.models import ApprovalDecision, PatchCandidate, RegisteredRevision
 
     inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
@@ -1402,7 +1437,7 @@ async def test_revision_revoked_after_testing_before_approval(db_session: AsyncS
     assert await db_session.scalar(select(ApprovalDecision).where(ApprovalDecision.candidate_id == cand.id)) is None
 
 
-async def test_revision_revoked_after_approval_before_apply(db_session: AsyncSession, tmp_path):
+async def test_revision_revoked_after_approval_before_apply(db_session: AsyncSession, tmp_path, legacy_repair_adapter):
     from app.db.models import PatchCandidate, RegisteredRevision
 
     inc, _, mgr, cand = await _prepare_proposed_candidate(db_session, tmp_path)
@@ -1424,7 +1459,7 @@ async def test_revision_revoked_after_approval_before_apply(db_session: AsyncSes
     assert refreshed_cand.status == "approved"
 
 
-async def test_testing_lease_expiry_rejects_acceptance(tmp_path: Path):
+async def test_testing_lease_expiry_rejects_acceptance(tmp_path: Path, legacy_repair_adapter):
     from sqlalchemy import update
 
     from app.agents.registry import AgentProtocol, AgentType, get_registry
@@ -1454,6 +1489,8 @@ async def test_testing_lease_expiry_rejects_acceptance(tmp_path: Path):
             inc_id, cand_id = inc.id, cand.id
             disp = WorkflowDispatcher("worker_exp")
             job = await disp.enqueue_job(db_session, inc_id)
+            job.run_id = inc.active_run_id
+            await db_session.commit()
             claimed = await disp.claim_job(db_session, job_id=job.id)
             assert claimed is not None
             job_id, generation = claimed.id, claimed.lease_generation
@@ -1480,7 +1517,7 @@ async def test_testing_lease_expiry_rejects_acceptance(tmp_path: Path):
                     lease_generation=generation,
                 )
             )
-            await entered_worker.wait()
+            await asyncio.wait_for(entered_worker.wait(), timeout=5)
             async with factory() as leaser:
                 await leaser.execute(
                     update(WorkflowJob)
@@ -1514,14 +1551,13 @@ async def test_testing_lease_expiry_rejects_acceptance(tmp_path: Path):
             event_payload = json.loads(ev.payload_json)
             assert event_payload["lease_generation"] == generation
             assert event_payload["reason"]
-            assert event_payload["invocation_id"] is None
-            assert event_payload["invocation_id_reason"]
+            assert str(uuid.UUID(event_payload["invocation_id"])) == event_payload["invocation_id"]
     finally:
         registry.register(orig_testing)
         await engine.dispose()
 
 
-async def test_testing_lease_reassigned_rejects_old_worker(db_session: AsyncSession, tmp_path):
+async def test_testing_lease_reassigned_rejects_old_worker(db_session: AsyncSession, tmp_path, legacy_repair_adapter):
     from app.agents.registry import AgentProtocol, AgentType, get_registry
     from app.db.models import PatchCandidate
 
@@ -1531,6 +1567,8 @@ async def test_testing_lease_reassigned_rejects_old_worker(db_session: AsyncSess
     w1 = WorkflowDispatcher("worker_old")
     w2 = WorkflowDispatcher("worker_new")
     job = await w1.enqueue_job(db_session, inc_id)
+    job.run_id = inc.active_run_id
+    await db_session.commit()
     claimed_1 = await w1.claim_job(db_session, job_id=job.id)
     assert claimed_1 is not None and claimed_1.lease_generation == 1
 
@@ -1570,7 +1608,9 @@ async def test_testing_lease_reassigned_rejects_old_worker(db_session: AsyncSess
         registry.register(orig_testing)
 
 
-async def test_old_worker_submits_late_successful_testing_result(db_session: AsyncSession, tmp_path):
+async def test_old_worker_submits_late_successful_testing_result(
+    db_session: AsyncSession, tmp_path, legacy_repair_adapter
+):
     from app.agents.registry import AgentProtocol, AgentType, get_registry
     from app.db.models import Incident, PatchCandidate, ValidationResult
 
@@ -1578,6 +1618,8 @@ async def test_old_worker_submits_late_successful_testing_result(db_session: Asy
     w1 = WorkflowDispatcher("worker_1")
     w2 = WorkflowDispatcher("worker_2")
     job = await w1.enqueue_job(db_session, inc.id)
+    job.run_id = inc.active_run_id
+    await db_session.commit()
     claimed_1 = await w1.claim_job(db_session, job_id=job.id)
     assert claimed_1 is not None
 
@@ -1633,7 +1675,9 @@ async def test_old_worker_submits_late_successful_testing_result(db_session: Asy
         registry.register(orig_testing)
 
 
-async def test_cancellation_during_testing_rejects_acceptance(db_session: AsyncSession, tmp_path):
+async def test_cancellation_during_testing_rejects_acceptance(
+    db_session: AsyncSession, tmp_path, legacy_repair_adapter
+):
     from app.agents.registry import AgentProtocol, AgentType, get_registry
     from app.db.models import Incident, PatchCandidate
 
@@ -1642,6 +1686,8 @@ async def test_cancellation_during_testing_rejects_acceptance(db_session: AsyncS
     cand_id = cand.id
     disp = WorkflowDispatcher("worker_cancel")
     job = await disp.enqueue_job(db_session, inc_id)
+    job.run_id = inc.active_run_id
+    await db_session.commit()
     claimed = await disp.claim_job(db_session, job_id=job.id)
     assert claimed is not None
 
@@ -1677,7 +1723,7 @@ async def test_cancellation_during_testing_rejects_acceptance(db_session: AsyncS
         registry.register(orig_testing)
 
 
-async def test_concurrent_testing_result_acceptance_independent_sessions(tmp_path):
+async def test_concurrent_testing_result_acceptance_independent_sessions(tmp_path, legacy_repair_adapter):
     from app.db.models import PatchCandidate
 
     db_path = Path(tmp_path) / "concurrent_testing.db"
@@ -1712,7 +1758,9 @@ async def test_concurrent_testing_result_acceptance_independent_sessions(tmp_pat
         await engine.dispose()
 
 
-async def test_repository_revocation_orders_testing_acceptance_independent_sessions(tmp_path: Path):
+async def test_repository_revocation_orders_testing_acceptance_independent_sessions(
+    tmp_path: Path, legacy_repair_adapter
+):
     """Acceptance linearizes at Manager's trust CAS; a later revoke makes it historical."""
     from app.agents.registry import AgentProtocol, AgentType, get_registry
     from app.core.errors import ControlledApplyDisabledError
@@ -1875,7 +1923,7 @@ async def test_repository_revocation_orders_testing_acceptance_independent_sessi
         await engine.dispose()
 
 
-async def test_repository_revocation_orders_human_approval_independent_sessions(tmp_path: Path):
+async def test_repository_revocation_orders_human_approval_independent_sessions(tmp_path: Path, legacy_repair_adapter):
     """Approval and repository revocation serialize through Manager's trust checks."""
     from app.core.errors import ControlledApplyDisabledError
     from app.db.models import ApprovalDecision, PatchCandidate, Repository, ValidationResult
@@ -2008,7 +2056,7 @@ async def test_repository_revocation_orders_human_approval_independent_sessions(
         await engine.dispose()
 
 
-async def test_stale_testing_worker_rejected_after_repository_generation_changes(tmp_path: Path):
+async def test_stale_testing_worker_rejected_after_repository_generation_changes(tmp_path: Path, legacy_repair_adapter):
     from app.agents.registry import AgentProtocol, AgentType, get_registry
     from app.db.models import IncidentEvent, PatchCandidate, RegisteredRevision, Repository, ValidationResult
     from app.services.blob_store import ContentAddressedBlobStore
@@ -2111,7 +2159,9 @@ async def test_stale_testing_worker_rejected_after_repository_generation_changes
         await engine.dispose()
 
 
-async def test_candidate_identity_or_hash_changes_before_testing_acceptance(db_session: AsyncSession, tmp_path):
+async def test_candidate_identity_or_hash_changes_before_testing_acceptance(
+    db_session: AsyncSession, tmp_path, legacy_repair_adapter
+):
     from app.agents.registry import AgentProtocol, AgentType, get_registry
     from app.db.models import PatchCandidate
 
@@ -2198,3 +2248,213 @@ async def test_valid_heartbeat_renewals_preserve_current_generation(db_session: 
     assert refreshed.lease_generation == 1
     assert refreshed.status == "running"
     assert refreshed.worker_id == "worker_heartbeat"
+
+
+@pytest.fixture
+async def leased_testing_case(tmp_path, legacy_repair_adapter):
+    engine, factory = await _make_file_session_factory(tmp_path)
+    try:
+        async with factory() as session:
+            incident, _, _, candidate = await _prepare_proposed_candidate(session, tmp_path)
+            dispatcher = WorkflowDispatcher("original-worker")
+            job = await dispatcher.enqueue_job(session, incident.id)
+            job.run_id = incident.active_run_id
+            await session.commit()
+            claimed = await dispatcher.claim_job(session, job_id=job.id)
+            assert claimed is not None
+            yield (
+                engine,
+                factory,
+                incident.id,
+                candidate.id,
+                incident.active_run_id,
+                job.id,
+                dispatcher,
+                claimed.lease_generation,
+            )
+    finally:
+        await engine.dispose()
+
+
+async def test_testing_lease_expires_while_waiting_for_write_guard(leased_testing_case, monkeypatch):
+    engine, factory, incident_id, candidate_id, run_id, job_id, dispatcher, generation = leased_testing_case
+    clock_before = datetime.now(UTC)
+    clock_now = clock_before
+
+    class AcceptanceClock:
+        @staticmethod
+        def now(tz):
+            return clock_now.astimezone(tz)
+
+    monkeypatch.setattr(manager_module, "datetime", AcceptanceClock)
+    invocation_id = uuid.uuid4()
+    monkeypatch.setattr(manager_module, "uuid", SimpleNamespace(uuid4=lambda: invocation_id))
+    registry = get_registry()
+    original = registry.get(AgentType.TESTING)
+    dispatched = asyncio.Event()
+    return_result = asyncio.Event()
+    attempting_guard = asyncio.Event()
+
+    class PausedTesting:
+        agent_type = AgentType.TESTING
+        timeout_seconds = original.timeout_seconds
+
+        async def execute(self, inp):
+            output = await original.execute(inp)
+            dispatched.set()
+            await return_result.wait()
+            return output
+
+    def observe_write(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE workflow_jobs"):
+            attempting_guard.set()
+
+    async def complete():
+        async with factory() as session:
+            with pytest.raises(ConflictError, match="lease lost, expired, or cancelled"):
+                await ManagerAgent(session).run_testing_stage(
+                    incident_id, job_id=job_id, lease_owner=dispatcher.worker_id, lease_generation=generation
+                )
+
+    registry.register(PausedTesting())
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            completion = tasks.create_task(complete())
+            await asyncio.wait_for(dispatched.wait(), timeout=5)
+            async with factory() as writer:
+                await writer.execute(
+                    update(WorkflowJob)
+                    .where(WorkflowJob.id == job_id)
+                    .values(lease_expires_at=clock_before + timedelta(seconds=1))
+                )
+                event.listen(engine.sync_engine, "before_cursor_execute", observe_write)
+                try:
+                    return_result.set()
+                    await asyncio.wait_for(attempting_guard.wait(), timeout=5)
+                    assert not completion.done()
+                    clock_now = clock_before + timedelta(seconds=2)
+                    await writer.commit()
+                finally:
+                    event.remove(engine.sync_engine, "before_cursor_execute", observe_write)
+    finally:
+        registry.register(original)
+
+    async with factory() as check:
+        candidate = await check.get(PatchCandidate, candidate_id)
+        run = await check.get(IncidentRun, run_id)
+        assert candidate.status == "proposed"
+        assert run.state == "validating"
+        assert await check.scalar(select(ValidationResult).where(ValidationResult.candidate_id == candidate_id)) is None
+        rejection = (
+            await check.scalars(
+                select(IncidentEvent).where(
+                    IncidentEvent.run_id == run_id, IncidentEvent.event_type == "testing_result_rejected"
+                )
+            )
+        ).one()
+        payload = json.loads(rejection.payload_json)
+        assert (payload["invocation_id"], payload["job_id"], payload["lease_generation"], payload["lease_owner"]) == (
+            str(invocation_id),
+            job_id,
+            generation,
+            dispatcher.worker_id,
+        )
+
+
+@pytest.mark.parametrize("same_worker", [False, True], ids=["different-workers", "same-worker"])
+async def test_concurrent_stale_testing_responses_preserve_accepted_evidence(
+    leased_testing_case, monkeypatch, same_worker
+):
+    _, factory, incident_id, candidate_id, run_id, job_id, first, initial_generation = leased_testing_case
+    second = first if same_worker else WorkflowDispatcher("second-worker")
+    current = first if same_worker else WorkflowDispatcher("current-worker")
+    workers = (first, second, current)
+    invocation_ids = [uuid.uuid4() for _ in workers]
+    invocation_sequence = iter(invocation_ids)
+    monkeypatch.setattr(manager_module, "uuid", SimpleNamespace(uuid4=lambda: next(invocation_sequence)))
+    registry = get_registry()
+    original = registry.get(AgentType.TESTING)
+    stale_dispatched = asyncio.Queue()
+    release_stale = asyncio.Event()
+    invocations = 0
+
+    class SequencedTesting:
+        agent_type = AgentType.TESTING
+        timeout_seconds = original.timeout_seconds
+
+        async def execute(self, inp):
+            nonlocal invocations
+            index = invocations
+            invocations += 1
+            output = await original.execute(inp)
+            output.data["environment_id"] = f"testing-invocation-{index}"
+            if index < 2:
+                stale_dispatched.put_nowait(index)
+                await release_stale.wait()
+            return output
+
+    async def reclaim(dispatcher):
+        async with factory() as session:
+            job = await session.get(WorkflowJob, job_id)
+            job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            await session.commit()
+            claimed = await dispatcher.claim_job(session, job_id=job_id)
+            assert claimed is not None and claimed.worker_id == dispatcher.worker_id
+            return claimed.lease_generation
+
+    async def run_testing(dispatcher, generation):
+        async with factory() as session:
+            return await ManagerAgent(session).run_testing_stage(
+                incident_id, job_id=job_id, lease_owner=dispatcher.worker_id, lease_generation=generation
+            )
+
+    async def stale_result(dispatcher, generation):
+        with pytest.raises(ConflictError, match="lease lost, expired, or cancelled"):
+            await run_testing(dispatcher, generation)
+
+    validations = select(ValidationResult).where(ValidationResult.candidate_id == candidate_id)
+    registry.register(SequencedTesting())
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(stale_result(first, initial_generation))
+            assert await asyncio.wait_for(stale_dispatched.get(), timeout=5) == 0
+            second_generation = await reclaim(second)
+            assert second_generation == initial_generation + 1
+            tasks.create_task(stale_result(second, second_generation))
+            assert await asyncio.wait_for(stale_dispatched.get(), timeout=5) == 1
+            current_generation = await reclaim(current)
+            assert current_generation == second_generation + 1
+            assert (await run_testing(current, current_generation))["all_passed"]
+            async with factory() as check:
+                accepted = (await check.scalars(validations)).one()
+                identity = (accepted.id, accepted.patch_hash, accepted.checks_json, accepted.environment_id)
+                assert accepted.status == "passed"
+                assert accepted.environment_id == "testing-invocation-2"
+            release_stale.set()
+    finally:
+        registry.register(original)
+
+    async with factory() as check:
+        accepted = (await check.scalars(validations)).one()
+        assert (accepted.id, accepted.patch_hash, accepted.checks_json, accepted.environment_id) == identity
+        assert accepted.status == "passed"
+        assert (await check.get(PatchCandidate, candidate_id)).status == "validated"
+        assert (await check.get(IncidentRun, run_id)).state == "awaiting_approval"
+        assert (await check.get(Incident, incident_id)).status == "awaiting_approval"
+        audit = (
+            await check.scalars(
+                select(IncidentEvent).where(
+                    IncidentEvent.run_id == run_id, IncidentEvent.event_type == "testing_result_rejected"
+                )
+            )
+        ).all()
+        payloads = [json.loads(row.payload_json) for row in audit]
+        assert len(payloads) == 2
+        assert all(payload["job_id"] == job_id and payload["candidate_id"] == candidate_id for payload in payloads)
+        assert {
+            (payload["invocation_id"], payload["lease_generation"], payload["lease_owner"], payload["attempt"])
+            for payload in payloads
+        } == {
+            (str(invocation_ids[0]), initial_generation, first.worker_id, 1),
+            (str(invocation_ids[1]), second_generation, second.worker_id, 2),
+        }

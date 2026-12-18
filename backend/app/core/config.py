@@ -41,6 +41,7 @@ class Settings(BaseSettings):
 
     llm_provider: str = "stub"
     diagnosis_worker_entrypoint: str | None = None
+    repair_snapshot_policy_entrypoint: str | None = None
     require_trusted_diagnosis: bool = False
     controlled_apply_enabled: bool = False
 

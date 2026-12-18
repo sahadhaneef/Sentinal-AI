@@ -15,6 +15,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..agents.registry import AgentInput, AgentOutput, AgentType, get_registry
+from ..agents.repair.integrity import SnapshotError, digest, verified_sources
+from ..agents.repair.manager_adapter import RegisteredRepairAgent
+from ..agents.repair.models import DiagnosisInfo, RepairRequest, TestingFeedback
+from ..agents.repair.patch_validation import changed_files as validate_patch
 from ..core.errors import ConflictError, NotFoundError
 from ..core.logging import get_logger
 from ..db.models import (
@@ -37,11 +41,13 @@ from ..db.models import (
 )
 from ..diagnosis.contracts import validate_manifest_path
 from .apply import compute_patch_hash, extract_diff_files, split_diff_by_file
+from .repair_snapshot import RepairSnapshotScope, read_repair_snapshot
 
 if TYPE_CHECKING:
     pass
 
 logger = get_logger(__name__)
+_REPAIR_DIFF_STORAGE_PREFIX = "repair_diff_"
 
 # Canonical run states
 TERMINAL_STATES = {"resolved", "rejected", "manual_review", "unresolved", "error", "reported", "cancelled", "timed_out"}
@@ -650,7 +656,9 @@ class ManagerAgent:
             else None
         )
         if diagnosis is None or diagnosis.review_status != "approved" or diagnosis.status != "completed":
-            raise ConflictError("Repair requires an authorized approval for this run's accepted Diagnosis.")
+            from ..core.errors import DiagnosisApprovalRequiredError
+
+            raise DiagnosisApprovalRequiredError()
 
         provenance = await self.session.scalar(
             select(DiagnosisProvenance).where(
@@ -901,17 +909,14 @@ class ManagerAgent:
         run_id: str,
         candidate_id: str,
         patch_hash: str,
-        checks: list[dict[str, Any]],
-        environment_id: str,
-        duration_ms: int,
         reason: str,
         job_id: str | None,
         lease_owner: str | None,
         lease_generation: int | None,
-        attempt_number: int | None = None,
-        invocation_id: str | None = None,
+        invocation_id: str,
+        attempt: int,
     ) -> None:
-        """Persist rejected Testing evidence for audit without altering active workflow/candidate state."""
+        """Record the rejection without creating candidate validation evidence."""
         self.session.add(
             IncidentEvent(
                 incident_id=incident_id,
@@ -927,21 +932,246 @@ class ManagerAgent:
                         "job_id": job_id,
                         "lease_owner": lease_owner,
                         "lease_generation": lease_generation,
-                        "attempt_number": attempt_number,
                         "invocation_id": invocation_id,
-                        "invocation_id_reason": (
-                            None
-                            if invocation_id
-                            else "Testing Agent contract supplies no invocation ID for this stage."
-                        ),
-                        "environment_id": environment_id,
-                        "duration_ms": duration_ms,
-                        "checks": checks,
+                        "attempt": attempt,
                     }
                 ),
             )
         )
         await self.session.commit()
+
+    async def _is_verified_repair_candidate(self, candidate: PatchCandidate) -> bool:
+        artifact = await self.session.get(Artifact, candidate.diff_artifact_id) if candidate.diff_artifact_id else None
+        return artifact is not None and artifact.kind == "diff" and artifact.is_immutable
+
+    @staticmethod
+    def _repair_candidate_identity(candidate: PatchCandidate, application_id: str) -> dict[str, Any]:
+        return {
+            "candidate_id": candidate.id,
+            "application_id": application_id,
+            "artifact_id": candidate.diff_artifact_id,
+            "base_revision": candidate.base_revision,
+            "revision_id": candidate.revision_id,
+            "snapshot_id": candidate.snapshot_id,
+            "repository_id": candidate.repository_id,
+            "repository_trust_generation": candidate.repository_trust_generation,
+            "revision_validation_id": candidate.revision_validation_id,
+            "revision_validation_epoch": candidate.revision_validation_epoch,
+            "workflow_run_id": candidate.run_id,
+            "testing_run_id": candidate.testing_run_id,
+            "patch_hash": candidate.patch_hash,
+            "changed_files_json": candidate.changed_files_json,
+        }
+
+    async def _check_repair_candidate_provenance(
+        self, candidate: PatchCandidate, incident: Incident, run: IncidentRun
+    ) -> bool:
+        """Distinguish legacy candidates and verify Repair's durable identity."""
+        from sqlalchemy import select
+
+        artifact = (
+            await self.session.get(Artifact, candidate.diff_artifact_id, populate_existing=True)
+            if candidate.diff_artifact_id
+            else None
+        )
+        diff_bytes = candidate.diff_content.encode("utf-8")
+        exact_hash = digest(diff_bytes)
+        error = ConflictError("Repair candidate provenance is missing or inconsistent.")
+        records = await self.session.scalars(
+            select(IncidentEvent.payload_json).where(
+                IncidentEvent.incident_id == incident.id,
+                IncidentEvent.run_id == run.id,
+                IncidentEvent.event_type == "validating",
+                IncidentEvent.actor_type == "system",
+            )
+        )
+        expected = self._repair_candidate_identity(candidate, incident.application_id)
+        identities = []
+        for record in records:
+            try:
+                payload = json.loads(record)
+            except (TypeError, ValueError) as exc:
+                raise error from exc
+            if (
+                isinstance(payload, dict)
+                and payload.get("candidate_id") == candidate.id
+                and "repair_provenance" in payload
+            ):
+                identities.append(payload["repair_provenance"])
+
+        legacy_hash = compute_patch_hash(candidate.diff_content)
+        legacy_key = f"diff_{incident.id}_v{candidate.version}"
+        repair_key = f"{_REPAIR_DIFF_STORAGE_PREFIX}{incident.id}_v{candidate.version}"
+        is_repair = (
+            bool(identities)
+            or candidate.id.startswith("repair_")  # Pre-fix integration records.
+            or (artifact is not None and (artifact.is_immutable or artifact.storage_key == repair_key))
+            or (candidate.patch_hash == exact_hash and exact_hash != legacy_hash)
+        )
+        if (
+            artifact is None
+            or artifact.kind != "diff"
+            or artifact.content != candidate.diff_content
+            or artifact.size_bytes != len(diff_bytes)
+        ):
+            raise error
+        if not is_repair:
+            if (
+                artifact.storage_key != legacy_key
+                or candidate.patch_hash != legacy_hash
+                or artifact.sha256 != legacy_hash
+            ):
+                raise error
+            return False
+        if (
+            identities != [expected]
+            or candidate.run_id != run.id
+            or candidate.base_revision != incident.repository_revision
+            or not artifact.is_immutable
+            or artifact.storage_key != repair_key
+            or artifact.sha256 != exact_hash
+            or candidate.patch_hash != exact_hash
+        ):
+            raise error
+        return True
+
+    async def _prepare_repair_input(
+        self,
+        agent: RegisteredRepairAgent,
+        scope: RepairSnapshotScope,
+        diagnosis: Diagnosis,
+        attempts: list[PatchCandidate],
+    ) -> dict[str, Any]:
+        from sqlalchemy import select
+
+        from ..diagnosis.repository import compute_diagnosis_result_sha256
+
+        evidence = json.loads(diagnosis.evidence_json)
+        data = DiagnosisInfo.model_validate(
+            {
+                "incident_id": diagnosis.incident_id,
+                "run_id": diagnosis.run_id,
+                "status": diagnosis.status,
+                "hypothesis": diagnosis.hypothesis,
+                "confidence_label": diagnosis.confidence_label,
+                "uncertainty": diagnosis.uncertainty,
+                "suggested_direction": diagnosis.suggested_direction,
+                "evidence": evidence,
+            }
+        )
+        approved_hash = compute_diagnosis_result_sha256(
+            **data.model_dump(exclude={"evidence"}),
+            repository_revision=scope.repository_revision,
+            evidence=evidence,
+        )
+        if (
+            data.status != "completed"
+            or not data.evidence
+            or (
+                diagnosis.application_id,
+                diagnosis.repository_id,
+                diagnosis.revision_id,
+                diagnosis.repository_revision,
+                diagnosis.snapshot_id,
+                diagnosis.result_sha256,
+            )
+            != (
+                scope.application_id,
+                scope.repository_id,
+                scope.revision_id,
+                scope.repository_revision,
+                scope.snapshot_id,
+                approved_hash,
+            )
+        ):
+            raise SnapshotError("Diagnosis does not match the approved snapshot")
+        approval = await self.session.scalar(
+            select(DiagnosisReviewDecision.id).where(
+                DiagnosisReviewDecision.diagnosis_id == diagnosis.id,
+                DiagnosisReviewDecision.incident_id == scope.incident_id,
+                DiagnosisReviewDecision.run_id == scope.run_id,
+                DiagnosisReviewDecision.repository_revision == scope.repository_revision,
+                DiagnosisReviewDecision.diagnosis_sha256 == approved_hash,
+                DiagnosisReviewDecision.is_final.is_(True),
+                DiagnosisReviewDecision.decision == "approve",
+            )
+        )
+        if approval is None:
+            raise SnapshotError("Exact diagnosis approval required")
+
+        feedback = None
+        if attempts:
+            prior = max(attempts, key=lambda candidate: candidate.version)
+            incident, run = await self._get_incident_and_run(scope.incident_id)
+            if (
+                run.id != scope.run_id
+                or not await self._check_repair_candidate_provenance(prior, incident, run)
+                or await self._verify_active_registered_revision(
+                    incident, base_revision=prior.base_revision, candidate=prior
+                )
+                is None
+            ):
+                raise SnapshotError("Retry requires current trusted Repair provenance")
+            validation = await self.session.scalar(
+                select(ValidationResult)
+                .where(ValidationResult.candidate_id == prior.id)
+                .order_by(ValidationResult.created_at.desc(), ValidationResult.id.desc())
+                .limit(1)
+            )
+            if (
+                prior.status != "failed"
+                or prior.base_revision != scope.repository_revision
+                or not await self._is_verified_repair_candidate(prior)
+                or digest(prior.diff_content.encode("utf-8")) != prior.patch_hash
+                or validation is None
+                or validation.status != "failed"
+                or validation.patch_hash != prior.patch_hash
+                or validation.testing_run_id != prior.testing_run_id
+                or validation.workflow_run_id != prior.run_id
+                or validation.repository_id != prior.repository_id
+                or validation.repository_trust_generation != prior.repository_trust_generation
+                or validation.revision_id != prior.revision_id
+                or validation.snapshot_id != prior.snapshot_id
+                or validation.revision_validation_id != prior.revision_validation_id
+                or validation.revision_validation_epoch != prior.revision_validation_epoch
+                or not validation.is_final_attempt
+            ):
+                raise SnapshotError("Retry requires matching failed Testing feedback")
+
+            # Forward structured outcomes only. Raw test evidence can contain secrets.
+            raw_checks = json.loads(validation.checks_json)
+            # Prioritize failed checks when the bounded handoff drops records.
+            selected = sorted(enumerate(raw_checks, 1), key=lambda item: item[1]["status"] != "failed")[:4]
+            checks = [
+                {
+                    "name": f"check_{index}",
+                    "status": "not_run" if check["status"] == "skipped" else check["status"],
+                    "exit_code": check["exit_code"],
+                    "evidence": "",
+                }
+                for index, check in selected
+            ]
+            if not any(check["status"] == "failed" for check in checks):
+                raise SnapshotError("Retry requires a recorded failed check")
+            feedback = TestingFeedback(
+                candidate_id=prior.id,
+                patch_hash=prior.patch_hash,
+                base_revision=prior.base_revision,
+                status="failed",
+                checks=checks,
+            )
+
+        source_context, snapshot = await read_repair_snapshot(self.session, scope, agent.snapshot_policy)
+        request = RepairRequest(
+            application_id=scope.application_id,
+            incident_id=scope.incident_id,
+            run_id=scope.run_id,
+            diagnosis=data,
+            source_context=source_context,
+            revision_attempt=len(attempts),
+            testing_feedback=feedback,
+        )
+        return {"repair_request": request, "repair_snapshot": snapshot}
 
     async def run_repair_stage(
         self,
@@ -1060,7 +1290,12 @@ class ManagerAgent:
         from ..core.config import get_settings
 
         settings = get_settings()
-        if len(all_candidates) >= settings.max_candidate_revisions:
+        agent = self.registry.get(AgentType.REPAIR)
+        real_repair = isinstance(agent, RegisteredRepairAgent)
+        attempts = (
+            [candidate for candidate in all_candidates if candidate.run_id == run.id] if real_repair else all_candidates
+        )
+        if len(attempts) >= settings.max_candidate_revisions:
             await self._transition(
                 incident,
                 run,
@@ -1091,18 +1326,60 @@ class ManagerAgent:
                 "error_type": incident.error_type,
                 "error_message": incident.message,
                 "diagnosis": diag_context,
-                "attempt": len(all_candidates) + 1,
+                "attempt": len(attempts) + 1,
+                "accepted_diagnosis_id": latest_diag.id,
+                "diagnosis_sha256": latest_diag.result_sha256,
                 "candidate_id": candidate_id,
                 "repair_invocation_id": repair_invocation_id,
                 "incident_id": incident.id,
                 "workflow_run_id": run.id,
                 "testing_run_id": testing_run_id,
-                "trust_context": trust_context,
+                "trust_context": dict(trust_context),
             },
         )
-        agent = self.registry.get(AgentType.REPAIR)
         timed_out = False
+        scope = None
         try:
+            if real_repair:
+                scope = RepairSnapshotScope.from_incident(incident, run_id)
+                from ..trust.contracts import TrustContextDTO
+
+                issued_context = TrustContextDTO.model_validate(trust_context)
+                inp.extra.update(await self._prepare_repair_input(agent, scope, latest_diag, attempts))
+                # Keep the authoritative context and snapshot outside agent-produced data.
+                trusted_request = inp.extra["repair_request"]
+                trusted_snapshot = inp.extra["repair_snapshot"]
+                if (
+                    scope.application_id,
+                    scope.repository_id,
+                    scope.revision_id,
+                    scope.repository_revision,
+                    scope.snapshot_id,
+                ) != (
+                    issued_context.application_id,
+                    issued_context.repository_id,
+                    issued_context.revision_id,
+                    issued_context.repository_revision,
+                    issued_context.snapshot_id,
+                ):
+                    raise SnapshotError("Repair snapshot scope differs from issued trust.")
+                current_revision = await self._verify_active_registered_revision(incident)
+                current_repository = await self.session.get(
+                    Repository, issued_context.repository_id, populate_existing=True
+                )
+                if current_revision is None or current_repository is None:
+                    raise SnapshotError("Repair trust context expired during snapshot preparation.")
+                if (
+                    self._repository_trust_service()._trust_context(current_revision, current_repository)
+                    != issued_context
+                ):
+                    raise SnapshotError("Repair trust context changed during snapshot preparation.")
+                inp.extra["repair_snapshot_trust"] = issued_context
+                inp.extra["repair_snapshot_scope"] = scope
+                trusted_sources = verified_sources(trusted_request, trusted_snapshot)
+            elif latest_diag.invocation_id and getattr(agent, "is_stub", False):
+                raise SnapshotError("Trusted Diagnosis requires configured Repair.")
+            await self.session.commit()
             output: AgentOutput = await asyncio.wait_for(
                 agent.execute(inp),
                 timeout=float(agent.timeout_seconds),
@@ -1113,8 +1390,8 @@ class ManagerAgent:
                 success=False,
                 error=f"Repair Agent timed out after {agent.timeout_seconds} seconds.",
             )
-        except Exception as exc:
-            output = AgentOutput(success=False, error=str(exc))
+        except Exception:
+            output = AgentOutput(success=False, error="Repair input or execution could not be verified.")
 
         duration_ms = int((datetime.now(UTC) - start).total_seconds() * 1000)
         incident = await self.session.scalar(
@@ -1166,8 +1443,8 @@ class ManagerAgent:
             from ..trust.contracts import RepairCandidateDTO
 
             RepairCandidateDTO.model_validate(data)
-        except Exception as exc:
-            validation_errors.append(f"Repair candidate does not satisfy the strict shared contract: {exc}")
+        except Exception:
+            validation_errors.append("Repair candidate does not satisfy the strict shared contract.")
 
         if data.get("candidate_id") != candidate_id:
             validation_errors.append("Repair candidate_id does not match the Manager reservation.")
@@ -1175,11 +1452,13 @@ class ManagerAgent:
             validation_errors.append("Repair testing_run_id does not match the Manager reservation.")
         if data.get("trust_context") != trust_context:
             validation_errors.append("Repair trust_context does not match the Manager-issued context.")
+        if data.get("diff_artifact_id") is not None:
+            validation_errors.append("Repair diff artifact identity is allocated only by Manager.")
 
         diff_text = data.get("diff", "")
         if not isinstance(diff_text, str) or not diff_text.strip():
             validation_errors.append("Repair Agent returned an empty diff.")
-        else:
+        elif not real_repair:
             has_hunk = any(line.startswith("@@ ") for line in diff_text.splitlines())
             has_change = any(
                 (line.startswith("+") and not line.startswith("+++"))
@@ -1206,9 +1485,21 @@ class ManagerAgent:
                 if not _is_safe_relative_path(cf):
                     validation_errors.append(f"Unsafe or invalid changed_file path '{cf}'.")
 
-        computed_hash = compute_patch_hash(diff_text) if isinstance(diff_text, str) and diff_text.strip() else ""
         supplied_hash = str(data.get("patch_hash") or "").strip()
-        if supplied_hash and computed_hash:
+        if real_repair:
+            computed_hash = digest(diff_text.encode("utf-8")) if isinstance(diff_text, str) else ""
+            if not computed_hash or supplied_hash != computed_hash:
+                validation_errors.append("Repair exact patch identity is missing.")
+            else:
+                try:
+                    verified_paths = validate_patch(diff_text.encode("utf-8"), trusted_sources)
+                    if tuple(changed_files) != verified_paths:
+                        raise ValueError("Changed files mismatch")
+                except ValueError:
+                    validation_errors.append("Repair patch failed independent trusted-source verification.")
+        else:
+            computed_hash = compute_patch_hash(diff_text) if isinstance(diff_text, str) and diff_text.strip() else ""
+        if not real_repair and supplied_hash and computed_hash:
             import hashlib
 
             raw_hash = "sha256:" + hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
@@ -1217,7 +1508,7 @@ class ManagerAgent:
                     f"Supplied patch_hash '{supplied_hash}' does not match computed hash '{computed_hash}'."
                 )
 
-        if isinstance(diff_text, str) and diff_text.strip() and not validation_errors:
+        if not real_repair and isinstance(diff_text, str) and diff_text.strip() and not validation_errors:
             diff_files = extract_diff_files(diff_text)
             for df in diff_files:
                 if not _is_safe_relative_path(df):
@@ -1254,7 +1545,7 @@ class ManagerAgent:
             await self.session.commit()
             return {"stage": "generating_patch", "status": "manual_review", "error": err_summary}
 
-        version = len(all_candidates) + 1
+        version = max((candidate.version for candidate in all_candidates), default=0) + 1
 
         await self._fence_repair_result(
             incident_id=incident_id,
@@ -1264,6 +1555,10 @@ class ManagerAgent:
             lease_generation=lease_generation,
             now=datetime.now(UTC),
         )
+        await self.session.refresh(incident)
+        if real_repair and scope != RepairSnapshotScope.from_incident(incident, run_id):
+            await self.session.rollback()
+            raise ConflictError("Repair source scope changed before acceptance.")
         if self._requires_registered_revision(incident):
             reg = await self._verify_active_registered_revision(incident, base_revision=base_revision, serialize=True)
             current_repo = await self.session.scalar(
@@ -1275,6 +1570,9 @@ class ManagerAgent:
                 reg is None
                 or current_repo is None
                 or current_repo.trust_generation != trust_context["repository_trust_generation"]
+                or reg.application_id != trust_context["application_id"]
+                or reg.repository_id != trust_context["repository_id"]
+                or reg.repository_revision != trust_context["repository_revision"]
                 or reg.id != trust_context["revision_id"]
                 or reg.snapshot_id != trust_context["snapshot_id"]
                 or reg.active_validation_id != trust_context["revision_validation_id"]
@@ -1299,11 +1597,12 @@ class ManagerAgent:
         # Persist diff evidence only after Manager confirms the issued trust context is still current.
         diff_artifact = Artifact(
             kind="diff",
-            storage_key=f"diff_{incident_id}_v{version}",
+            storage_key=f"{_REPAIR_DIFF_STORAGE_PREFIX if real_repair else 'diff_'}{incident_id}_v{version}",
             sha256=computed_hash,
             content_type="text/plain",
             size_bytes=len(diff_text.encode("utf-8")),
             content=diff_text,
+            is_immutable=real_repair,
         )
         self.session.add(diff_artifact)
         await self.session.flush()
@@ -1339,14 +1638,56 @@ class ManagerAgent:
             output_artifact_id=diff_artifact.id,
             duration_ms=duration_ms,
         )
-        await self._transition(
-            incident,
-            run,
-            "validating",
-            payload={"candidate_id": candidate.id, "version": version, "patch_hash": computed_hash},
-        )
+        payload: dict[str, Any] = {"candidate_id": candidate.id, "version": version, "patch_hash": computed_hash}
+        if real_repair:
+            payload["repair_provenance"] = self._repair_candidate_identity(candidate, incident.application_id)
+            payload["repair_dispatch"] = {
+                "repair_invocation_id": repair_invocation_id,
+                "accepted_diagnosis_id": latest_diag.id,
+                "diagnosis_sha256": latest_diag.result_sha256,
+                "trust_context": trust_context,
+            }
+        await self._transition(incident, run, "validating", payload=payload)
         await self.session.commit()
         return {"stage": "generating_patch", "status": "validating", "candidate_id": candidate.id}
+
+    @staticmethod
+    def _testing_candidate_identity(candidate: PatchCandidate) -> tuple[Any, ...]:
+        return (
+            candidate.id,
+            candidate.incident_id,
+            candidate.run_id,
+            candidate.version,
+            candidate.status,
+            candidate.base_revision,
+            candidate.revision_id,
+            candidate.snapshot_id,
+            candidate.repository_id,
+            candidate.repository_trust_generation,
+            candidate.revision_validation_id,
+            candidate.revision_validation_epoch,
+            candidate.testing_run_id,
+            candidate.patch_hash,
+            candidate.diff_artifact_id,
+            candidate.changed_files_json,
+            candidate.diff_content,
+        )
+
+    async def _latest_run_candidate(self, incident_id: str, run_id: str) -> PatchCandidate | None:
+        from sqlalchemy import select
+
+        candidates = (
+            await self.session.scalars(
+                select(PatchCandidate)
+                .where(PatchCandidate.incident_id == incident_id, PatchCandidate.run_id == run_id)
+                .order_by(PatchCandidate.version.desc())
+                .limit(2)
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        if len(candidates) == 2 and candidates[0].version == candidates[1].version:
+            raise ConflictError("Current patch candidate version is ambiguous.")
+        return candidates[0] if candidates else None
 
     async def run_testing_stage(
         self,
@@ -1361,33 +1702,38 @@ class ManagerAgent:
 
         from sqlalchemy import select, update
 
-        await self._verify_job_lease(
+        job = await self._verify_job_lease(
             job_id=job_id,
             lease_owner=lease_owner,
             lease_generation=lease_generation,
             now=datetime.now(UTC),
         )
         incident, run = await self._get_incident_and_run(incident_id)
+        run_id = run.id
+        managed_job = (
+            select(WorkflowJob.id)
+            .where(
+                WorkflowJob.incident_id == incident_id,
+                (WorkflowJob.run_id == run_id) | WorkflowJob.run_id.is_(None),
+                WorkflowJob.status.in_(["queued", "claimed", "running"]),
+            )
+            .exists()
+        )
+        if job is not None and (job.incident_id != incident_id or job.run_id != run_id):
+            raise ConflictError("Testing job is outside the active incident and run.")
+        if job is None and await self.session.scalar(select(managed_job)):
+            raise ConflictError("Testing requires the active dispatcher lease.")
         if run.state != "validating":
             await self._transition(incident, run, "validating")
 
-        # Get latest candidate
-        candidates = (
-            await self.session.scalars(
-                select(PatchCandidate)
-                .where(PatchCandidate.incident_id == incident_id)
-                .order_by(PatchCandidate.version.desc())
-            )
-        ).all()
-
-        if not candidates:
+        candidate = await self._latest_run_candidate(incident_id, run_id)
+        if candidate is None:
             await self._transition(
                 incident, run, "manual_review", payload={"reason": "No patch candidate available for testing."}
             )
             await self.session.commit()
             return {"stage": "validating", "status": "manual_review", "error": "No candidate."}
 
-        candidate = candidates[0]
         run_id = run.id
         candidate_id = candidate.id
         candidate_patch_hash = candidate.patch_hash
@@ -1447,23 +1793,49 @@ class ManagerAgent:
 
         run_id = run.id
         start = datetime.now(UTC)
+        from ..trust.contracts import TestingDispatchDTO
+
+        invocation_id = str(uuid.uuid4())
+        testing_dispatch = TestingDispatchDTO(
+            testing_invocation_id=invocation_id,
+            incident_id=incident_id,
+            workflow_run_id=run_id,
+            testing_run_id=candidate.testing_run_id,
+            candidate_id=candidate.id,
+            patch_hash=candidate.patch_hash,
+            base_revision=candidate.base_revision,
+            trust_context=trust_context,
+        )
         inp = AgentInput(
             incident_id=incident_id,
             run_id=run.id,
             repository_revision=incident.repository_revision,
             extra={
-                "candidate_id": candidate.id,
-                "patch_hash": candidate.patch_hash,
-                "base_revision": candidate.base_revision,
+                **testing_dispatch.model_dump(mode="json"),
                 "diff": candidate.diff_content,
                 "changed_files": json.loads(candidate.changed_files_json),
-                "workflow_run_id": candidate.run_id,
-                "testing_run_id": candidate.testing_run_id,
-                "testing_invocation_id": candidate.testing_run_id,
-                "trust_context": trust_context,
             },
         )
         agent = self.registry.get(AgentType.TESTING)
+        try:
+            exact_repair = await self._check_repair_candidate_provenance(candidate, incident, run)
+            if exact_repair and getattr(agent, "is_stub", False):
+                raise ConflictError("Verified Repair candidate requires real Testing.")
+        except ConflictError as exc:
+            await self._transition(incident, run, "manual_review", payload={"reason": exc.message})
+            await self.session.commit()
+            return {"stage": "validating", "status": "manual_review", "error": exc.message}
+        submitted = self._testing_candidate_identity(candidate)
+        submitted_scope = (
+            incident.application_id,
+            incident.repository_id,
+            incident.revision_id,
+            incident.snapshot_id,
+            incident.repository_revision,
+            run.attempt,
+        )
+        job_attempt = job.attempt if job is not None else None
+        await self.session.commit()
         timed_out = False
         try:
             output: AgentOutput = await asyncio.wait_for(
@@ -1512,15 +1884,13 @@ class ManagerAgent:
                 f"Testing base_revision '{returned_rev}' does not match '{candidate.base_revision}'."
             )
 
-        for key, expected in (
-            ("testing_invocation_id", candidate.testing_run_id),
-            ("workflow_run_id", candidate.run_id),
-            ("testing_run_id", candidate.testing_run_id),
-            ("candidate_id", candidate.id),
-            ("patch_hash", candidate.patch_hash),
-            ("base_revision", candidate.base_revision),
-            ("trust_context", trust_context),
+        if exact_repair and (
+            bool(data.get("stub"))
+            or (returned_cid, returned_hash, returned_rev)
+            != (candidate_id, candidate_patch_hash, candidate_base_revision)
         ):
+            validation_errors.append("Testing must attest the exact candidate and must be non-simulated.")
+        for key, expected in testing_dispatch.model_dump(mode="json").items():
             if data.get(key) != expected:
                 validation_errors.append(f"Testing {key} does not match the Manager's durable candidate identity.")
 
@@ -1595,15 +1965,15 @@ class ManagerAgent:
                     }
                 )
 
-        if validation_errors and test_status == "passed":
+        if validation_errors and (exact_repair or test_status == "passed"):
             test_status = "timeout" if timed_out else "error"
 
         try:
             from ..trust.contracts import TestingResultDTO
 
             TestingResultDTO.model_validate(data)
-        except Exception as exc:
-            validation_errors.append(f"Testing result does not satisfy the strict shared contract: {exc}")
+        except Exception:
+            validation_errors.append("Testing result does not satisfy the strict shared contract.")
 
         all_passed = (
             output.success
@@ -1613,82 +1983,106 @@ class ManagerAgent:
             and all(c["status"] == "passed" and c["exit_code"] == 0 and bool(c["evidence"]) for c in checks)
         )
 
+        if test_status == "passed" and not all_passed:
+            test_status = "error"
+
         # Atomic acceptance in a single DB transaction
         accept_now = datetime.now(UTC)
         env_id = str(data.get("environment_id") or f"sandbox_{candidate_id}")
         recorded_duration_ms = int(data.get("duration_ms", duration_ms) or duration_ms)
 
-        # Re-read authoritative state bypassing any stale identity-map values
-        fresh_incident = await self.session.scalar(
-            select(Incident).where(Incident.id == incident_id).execution_options(populate_existing=True)
-        )
-        fresh_run = await self.session.scalar(
-            select(IncidentRun).where(IncidentRun.id == run_id).execution_options(populate_existing=True)
-        )
-        fresh_candidate = await self.session.scalar(
-            select(PatchCandidate)
-            .where(
-                PatchCandidate.id == candidate_id,
-                PatchCandidate.incident_id == incident_id,
+        async def reject_completion(reason: str) -> None:
+            await self.session.rollback()
+            await self._preserve_rejected_testing_audit(
+                incident_id=incident_id,
+                run_id=run_id,
+                candidate_id=candidate_id,
+                patch_hash=candidate_patch_hash,
+                reason=reason,
+                job_id=job_id,
+                lease_owner=lease_owner,
+                lease_generation=lease_generation,
+                invocation_id=invocation_id,
+                attempt=job_attempt or submitted_scope[-1],
             )
-            .execution_options(populate_existing=True)
-        )
+            raise ConflictError(reason)
 
-        # 1. Lease fence check (when dispatched via WorkflowDispatcher)
         if job_id is not None:
-            if lease_owner is None or lease_generation is None:
-                await self.session.rollback()
-                await self._preserve_rejected_testing_audit(
-                    incident_id=incident_id,
-                    run_id=run_id,
-                    candidate_id=candidate_id,
-                    patch_hash=candidate_patch_hash,
-                    checks=checks,
-                    environment_id=env_id,
-                    duration_ms=recorded_duration_ms,
-                    reason="Missing lease_owner or lease_generation for dispatcher job.",
-                    job_id=job_id,
-                    lease_owner=lease_owner,
-                    lease_generation=lease_generation,
-                )
-                raise ConflictError("WorkflowJob lease_owner and lease_generation are required.")
-
             job_cas = await self.session.execute(
                 update(WorkflowJob)
                 .where(
                     WorkflowJob.id == job_id,
+                    WorkflowJob.incident_id == incident_id,
+                    WorkflowJob.run_id == run_id,
                     WorkflowJob.worker_id == lease_owner,
                     WorkflowJob.lease_generation == lease_generation,
                     WorkflowJob.status.in_(["claimed", "running"]),
                     WorkflowJob.cancel_requested.is_(False),
                     WorkflowJob.lease_expires_at.is_not(None),
                 )
-                .values(updated_at=accept_now)
+                .values(updated_at=WorkflowJob.updated_at)
+                .execution_options(synchronize_session=False)
             )
-            job_row = await self.session.scalar(
-                select(WorkflowJob).where(WorkflowJob.id == job_id).execution_options(populate_existing=True)
-            )
+            job_row = await self.session.get(WorkflowJob, job_id, populate_existing=True)
+            # Sample time after the write claim, which may have waited on another writer.
+            accept_now = datetime.now(UTC)
             if (
                 job_cas.rowcount != 1
                 or job_row is None
                 or job_row.lease_expires_at is None
                 or _ensure_aware_utc(job_row.lease_expires_at) <= accept_now
             ):
-                await self.session.rollback()
-                await self._preserve_rejected_testing_audit(
-                    incident_id=incident_id,
-                    run_id=run_id,
-                    candidate_id=candidate_id,
-                    patch_hash=candidate_patch_hash,
-                    checks=checks,
-                    environment_id=env_id,
-                    duration_ms=recorded_duration_ms,
-                    reason="WorkflowJob lease expired, reassigned, superseded, or cancelled.",
-                    job_id=job_id,
-                    lease_owner=lease_owner,
-                    lease_generation=lease_generation,
+                await reject_completion("WorkflowJob lease lost, expired, or cancelled before Testing acceptance.")
+        else:
+            direct_claim = await self.session.execute(
+                update(Incident)
+                .where(
+                    Incident.id == incident_id,
+                    Incident.active_run_id == run_id,
+                    Incident.status == "validating",
+                    ~managed_job,
                 )
-                raise ConflictError("WorkflowJob lease lost, expired, or cancelled before Testing acceptance.")
+                .values(status="validating")
+                .execution_options(synchronize_session=False)
+            )
+            if direct_claim.rowcount != 1:
+                await reject_completion("Testing result has no lease for managed work or the run changed.")
+
+        fresh_incident = await self.session.get(Incident, incident_id, populate_existing=True)
+        fresh_run = await self.session.get(IncidentRun, run_id, populate_existing=True)
+        try:
+            fresh_candidate = await self._latest_run_candidate(incident_id, run_id)
+        except ConflictError:
+            await reject_completion("Current Testing candidate is ambiguous.")
+        if (
+            fresh_incident is None
+            or fresh_run is None
+            or fresh_candidate is None
+            or fresh_incident.active_run_id != run_id
+            or fresh_incident.status != "validating"
+            or fresh_run.state != "validating"
+            or fresh_run.finished_at is not None
+            or self._testing_candidate_identity(fresh_candidate) != submitted
+            or (
+                fresh_incident.application_id,
+                fresh_incident.repository_id,
+                fresh_incident.revision_id,
+                fresh_incident.snapshot_id,
+                fresh_incident.repository_revision,
+                fresh_run.attempt,
+            )
+            != submitted_scope
+        ):
+            await reject_completion("Testing result no longer matches the current patch candidate.")
+        try:
+            same_provenance = (
+                await self._check_repair_candidate_provenance(fresh_candidate, fresh_incident, fresh_run)
+                == exact_repair
+            )
+        except ConflictError:
+            same_provenance = False
+        if not same_provenance:
+            await reject_completion("Testing candidate provenance changed before acceptance.")
 
         # 2. Revision / snapshot revocation check at acceptance
         if fresh_incident is not None and self._requires_registered_revision(fresh_incident, fresh_candidate):
@@ -1733,21 +2127,7 @@ class ManagerAgent:
                     .values(status="manual_review", current_stage="manual_review", updated_at=accept_now)
                 )
                 if cand_stale_cas.rowcount != 1 or run_mr_cas.rowcount != 1 or inc_mr_cas.rowcount != 1:
-                    await self.session.rollback()
-                    await self._preserve_rejected_testing_audit(
-                        incident_id=incident_id,
-                        run_id=run_id,
-                        candidate_id=candidate_id,
-                        patch_hash=candidate_patch_hash,
-                        checks=checks,
-                        environment_id=env_id,
-                        duration_ms=recorded_duration_ms,
-                        reason="Revision revoked and workflow state changed concurrently.",
-                        job_id=job_id,
-                        lease_owner=lease_owner,
-                        lease_generation=lease_generation,
-                    )
-                    raise ConflictError("Revision revoked and workflow state changed before Testing acceptance.")
+                    await reject_completion("Revision revoked and workflow state changed concurrently.")
                 self.session.add(
                     IncidentEvent(
                         incident_id=incident_id,
@@ -1763,8 +2143,13 @@ class ManagerAgent:
                                 "checks": checks,
                                 "environment_id": env_id,
                                 "duration_ms": recorded_duration_ms,
-                                "invocation_id": None,
-                                "invocation_id_reason": "Testing Agent contract supplies no invocation ID for this stage.",
+                                "invocation_id": invocation_id,
+                                "testing_run_id": fresh_candidate.testing_run_id,
+                                "lease_owner": lease_owner,
+                                "lease_generation": lease_generation,
+                                "job_id": job_id,
+                                "attempt": job_attempt or submitted_scope[-1],
+                                "trust_context": trust_context,
                             }
                         ),
                     )
@@ -1788,6 +2173,9 @@ class ManagerAgent:
             if timed_out:
                 next_state = "timed_out"
                 retry_attempt = 0
+            elif exact_repair and test_status != "failed":
+                next_state = "manual_review"
+                retry_attempt = 0
             else:
                 from ..core.config import get_settings
 
@@ -1795,7 +2183,9 @@ class ManagerAgent:
                 existing_versions = (
                     await self.session.scalars(select(PatchCandidate).where(PatchCandidate.incident_id == incident_id))
                 ).all()
-                retry_attempt = len(existing_versions)
+                retry_attempt = (
+                    sum(c.run_id == run_id for c in existing_versions) if exact_repair else len(existing_versions)
+                )
                 next_state = "revision_requested" if retry_attempt < settings.max_candidate_revisions else "unresolved"
 
         cand_conditions = [
@@ -1848,21 +2238,9 @@ class ManagerAgent:
             or run_cas.rowcount != 1
             or inc_cas.rowcount != 1
         ):
-            await self.session.rollback()
-            await self._preserve_rejected_testing_audit(
-                incident_id=incident_id,
-                run_id=run_id,
-                candidate_id=candidate_id,
-                patch_hash=candidate_patch_hash,
-                checks=checks,
-                environment_id=env_id,
-                duration_ms=recorded_duration_ms,
-                reason="Candidate identity, patch hash, run state, or active incident changed before Testing acceptance.",
-                job_id=job_id,
-                lease_owner=lease_owner,
-                lease_generation=lease_generation,
+            await reject_completion(
+                "Candidate identity, patch hash, run state, or active incident changed before Testing acceptance."
             )
-            raise ConflictError("Testing result acceptance rejected due to stale candidate or concurrent state change.")
 
         validation = ValidationResult(
             candidate_id=candidate_id,
@@ -1886,6 +2264,14 @@ class ManagerAgent:
         self.session.add(validation)
         await self.session.flush()
 
+        testing_audit_identity = {
+            "candidate_id": candidate_id,
+            "patch_hash": candidate_patch_hash,
+            "testing_run_id": testing_dispatch.testing_run_id,
+            "testing_invocation_id": invocation_id,
+            "testing_attempt_number": testing_attempt_number,
+            "trust_context": testing_dispatch.trust_context.model_dump(mode="json"),
+        }
         if all_passed:
             await self._record_execution(
                 fresh_run,
@@ -1901,7 +2287,7 @@ class ManagerAgent:
                 event_type=next_state,
                 actor_type="system",
                 actor_id=lease_owner or "manager",
-                payload={"candidate_id": candidate_id, "test_status": "passed"},
+                payload={**testing_audit_identity, "test_status": "passed"},
             )
         else:
             err_payload = {"status": test_status, "errors": validation_errors}
@@ -1915,6 +2301,8 @@ class ManagerAgent:
             )
             if timed_out:
                 ev_payload: dict[str, Any] = {"reason": output.error or "Testing timed out."}
+            elif next_state == "manual_review":
+                ev_payload = {"reason": run_values["last_error"]}
             elif next_state == "revision_requested":
                 ev_payload = {"reason": run_values["last_error"], "attempt": retry_attempt}
             else:
@@ -1925,7 +2313,7 @@ class ManagerAgent:
                 event_type=next_state,
                 actor_type="system",
                 actor_id=lease_owner or "manager",
-                payload=ev_payload,
+                payload={**testing_audit_identity, **ev_payload},
             )
 
         await self.session.commit()
@@ -2019,7 +2407,7 @@ class ManagerAgent:
         comment: str | None,
     ) -> dict[str, Any]:
         """Human approval gate ? enforces all security invariants."""
-        from sqlalchemy import select
+        from sqlalchemy import select, update
 
         from ..core.errors import (
             CandidateStaleError,
@@ -2027,90 +2415,138 @@ class ManagerAgent:
         )
 
         incident, run = await self._get_incident_and_run(incident_id)
-
-        # Retrieve and verify candidate
-        candidate = await self.session.scalar(
-            select(PatchCandidate).where(
-                PatchCandidate.id == candidate_id,
-                PatchCandidate.incident_id == incident_id,
-            )
+        guard = await self.session.execute(
+            update(Incident)
+            .where(Incident.id == incident_id, Incident.active_run_id == run.id, Incident.status == "awaiting_approval")
+            .values(status="awaiting_approval")
+            .execution_options(synchronize_session=False)
         )
-        if not candidate:
-            raise NotFoundError("PatchCandidate")
-
-        latest_candidate = await self.session.scalar(
-            select(PatchCandidate)
-            .where(PatchCandidate.incident_id == incident_id, PatchCandidate.run_id == run.id)
-            .order_by(PatchCandidate.version.desc())
-        )
-        if candidate.run_id != run.id or latest_candidate is None or latest_candidate.id != candidate.id:
-            raise CandidateStaleError()
-        if incident.status != "awaiting_approval" or run.state != "awaiting_approval":
+        if guard.rowcount != 1:
+            await self.session.rollback()
             raise ConflictError("This incident is not awaiting an approval decision.")
-        if candidate.status != "validated":
-            raise CandidateStaleError()
+        await self.session.refresh(incident)
+        await self.session.refresh(run)
 
-        # Security checks ? server enforces independently of frontend
-        if candidate.patch_hash != patch_hash:
-            raise CandidateStaleError()
-        if candidate.base_revision != base_revision:
-            raise CandidateStaleError()
-        if candidate.status == "stale":
-            raise CandidateStaleError()
-
-        # Verify application revision hasn't changed
-        from ..db.models import Application
-
-        app = await self.session.scalar(select(Application).where(Application.id == incident.application_id))
-        if app and app.repository_revision != base_revision:
-            candidate.status = "stale"
-            await self.session.commit()
-            raise CandidateStaleError()
-
-        reg = await self._verify_active_registered_revision(
-            incident, base_revision=base_revision, candidate=candidate, serialize=True
-        )
-        if reg is None:
-            candidate.status = "stale"
-            await self.session.commit()
-            raise CandidateStaleError()
-
-        if decision == "approve":
-            # Verify tests passed – never approve failed or empty tests
-            latest_validation = await self.session.scalar(
-                select(ValidationResult)
-                .join(PatchCandidate, PatchCandidate.id == ValidationResult.candidate_id)
+        try:
+            # Retrieve and verify candidate
+            candidate = await self.session.scalar(
+                select(PatchCandidate)
                 .where(
-                    ValidationResult.candidate_id == candidate_id,
-                    ValidationResult.patch_hash == candidate.patch_hash,
-                    ValidationResult.testing_run_id == candidate.testing_run_id,
-                    ValidationResult.workflow_run_id == candidate.run_id,
-                    ValidationResult.repository_id == candidate.repository_id,
-                    ValidationResult.repository_trust_generation == candidate.repository_trust_generation,
-                    ValidationResult.revision_id == candidate.revision_id,
-                    ValidationResult.snapshot_id == candidate.snapshot_id,
-                    ValidationResult.revision_validation_id == candidate.revision_validation_id,
-                    ValidationResult.revision_validation_epoch == candidate.revision_validation_epoch,
-                    ValidationResult.is_final_attempt.is_(True),
-                    ValidationResult.status == "passed",
+                    PatchCandidate.id == candidate_id,
                     PatchCandidate.incident_id == incident_id,
-                    PatchCandidate.run_id == run.id,
-                    PatchCandidate.revision_id == incident.revision_id,
-                    PatchCandidate.snapshot_id == incident.snapshot_id,
                 )
-                .order_by(ValidationResult.created_at.desc())
+                .execution_options(populate_existing=True)
             )
-            if not latest_validation or latest_validation.status != "passed":
-                raise TestsNotPassedError()
+            if not candidate:
+                raise NotFoundError("PatchCandidate")
 
-            # Verify all individual checks passed with exit_code == 0
-            checks = json.loads(latest_validation.checks_json)
-            if not checks or not all(c.get("status") == "passed" and c.get("exit_code") == 0 for c in checks):
-                raise TestsNotPassedError()
+            latest_candidate = await self._latest_run_candidate(incident_id, run.id)
+            if candidate.run_id != run.id or latest_candidate is None or latest_candidate.id != candidate.id:
+                raise CandidateStaleError()
+            if incident.status != "awaiting_approval" or run.state != "awaiting_approval":
+                raise ConflictError("This incident is not awaiting an approval decision.")
+            if candidate.status != "validated":
+                raise CandidateStaleError()
+
+            # Security checks ? server enforces independently of frontend
+            if candidate.patch_hash != patch_hash:
+                raise CandidateStaleError()
+            if candidate.base_revision != base_revision:
+                raise CandidateStaleError()
+            if candidate.status == "stale":
+                raise CandidateStaleError()
+
+            # Verify application revision hasn't changed
+            from ..db.models import Application
+
+            app = await self.session.get(Application, incident.application_id, populate_existing=True)
+            if app and app.repository_revision != base_revision:
+                candidate.status = "stale"
+                await self.session.commit()
+                raise CandidateStaleError()
+
+            if self._requires_registered_revision(incident, candidate):
+                reg = await self._verify_active_registered_revision(
+                    incident, base_revision=base_revision, candidate=candidate, serialize=True
+                )
+                if reg is None:
+                    candidate.status = "stale"
+                    await self.session.commit()
+                    raise CandidateStaleError()
+
+            if decision == "approve":
+                await self._check_repair_candidate_provenance(candidate, incident, run)
+                results = (
+                    await self.session.scalars(
+                        select(ValidationResult)
+                        .where(ValidationResult.candidate_id == candidate.id)
+                        .order_by(ValidationResult.created_at.desc())
+                        .limit(2)
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+                if not results or (len(results) == 2 and results[0].created_at == results[1].created_at):
+                    raise TestsNotPassedError()
+                validation = results[0]
+                from ..trust.contracts import EvidenceAuthorizationDTO
+
+                # All current trust fields were checked under the Manager write guard.
+                repo = await self.session.get(Repository, candidate.repository_id, populate_existing=True)
+                try:
+                    authorized = EvidenceAuthorizationDTO(
+                        candidate_id=candidate.id,
+                        patch_hash=candidate.patch_hash,
+                        workflow_run_id=candidate.run_id,
+                        testing_run_id=candidate.testing_run_id,
+                        trust_context=self._repository_trust_service()._trust_context(reg, repo),
+                    )
+                    evidence = EvidenceAuthorizationDTO(
+                        candidate_id=validation.candidate_id,
+                        patch_hash=validation.patch_hash,
+                        workflow_run_id=validation.workflow_run_id,
+                        testing_run_id=validation.testing_run_id,
+                        trust_context={
+                            "application_id": incident.application_id,
+                            "repository_id": validation.repository_id,
+                            "repository_trust_generation": validation.repository_trust_generation,
+                            "revision_id": validation.revision_id,
+                            "repository_revision": candidate.base_revision,
+                            "snapshot_id": validation.snapshot_id,
+                            "revision_validation_id": validation.revision_validation_id,
+                            "revision_validation_epoch": validation.revision_validation_epoch,
+                        },
+                    )
+                except ValueError as exc:
+                    raise TestsNotPassedError() from exc
+                if (
+                    validation.created_at < candidate.created_at
+                    or validation.status != "passed"
+                    or not validation.is_final_attempt
+                    or evidence != authorized
+                ):
+                    raise TestsNotPassedError()
+                try:
+                    checks = json.loads(validation.checks_json)
+                except (TypeError, ValueError) as exc:
+                    raise TestsNotPassedError() from exc
+                if (
+                    not isinstance(checks, list)
+                    or not checks
+                    or not all(
+                        isinstance(check, dict)
+                        and check.get("status") == "passed"
+                        and type(check.get("exit_code")) is int
+                        and check["exit_code"] == 0
+                        for check in checks
+                    )
+                ):
+                    raise TestsNotPassedError()
+
+        except (CandidateStaleError, ConflictError, NotFoundError, TestsNotPassedError):
+            await self.session.rollback()
+            raise
 
         # Atomic optimistic concurrency guard to prevent concurrent approval races
-        from sqlalchemy import update
-
         target_status = "approved" if decision == "approve" else "rejected"
         claim_res = await self.session.execute(
             update(Incident)
@@ -2140,6 +2576,8 @@ class ManagerAgent:
                 PatchCandidate.incident_id == incident_id,
                 PatchCandidate.run_id == run.id,
                 PatchCandidate.status == "validated",
+                PatchCandidate.patch_hash == patch_hash,
+                PatchCandidate.base_revision == base_revision,
             )
             .values(status=target_status)
             .execution_options(synchronize_session=False)
@@ -2256,6 +2694,9 @@ class ManagerAgent:
             raise CandidateStaleError()
         if incident.status != "approved" or run.state != "approved":
             raise ApprovalRequiredError()
+
+        if await self._check_repair_candidate_provenance(candidate, incident, run):
+            raise ConflictError("Controlled Apply support for verified Repair candidates is pending review.")
 
         # Security re-verification
         if candidate.patch_hash != patch_hash:

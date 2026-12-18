@@ -8,14 +8,24 @@ import uuid
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_session_token
-from app.db.models import Incident, IncidentEvent, PatchCandidate, RegisteredRevision, ValidationResult
+from app.db.models import (
+    ApprovalDecision,
+    Artifact,
+    Incident,
+    IncidentEvent,
+    PatchCandidate,
+    RegisteredRevision,
+    ValidationResult,
+)
 from app.db.session import get_db
 from app.diagnosis.repository import ManagerDiagnosisStore
 from app.main import app
+from app.services.apply import compute_patch_hash
 from app.services.blob_store import ContentAddressedBlobStore
 from app.services.manager import ManagerAgent
 
@@ -67,8 +77,21 @@ async def _seed_validated_candidate(client: AsyncClient, db_session: AsyncSessio
     incident.status = "awaiting_approval"
     incident.current_stage = "awaiting_approval"
     run.state = "awaiting_approval"
+    diff = "--- a/src/example.py\n+++ b/src/example.py\n@@ -1 +1 @@\n-old\n+new\n"
+    patch_hash = compute_patch_hash(diff)
+    artifact = Artifact(
+        kind="diff",
+        storage_key=f"diff_{incident_id}_v1",
+        sha256=patch_hash,
+        content_type="text/plain",
+        size_bytes=len(diff.encode("utf-8")),
+        content=diff,
+        is_immutable=False,
+    )
+    db_session.add(artifact)
+    await db_session.flush()
     candidate = PatchCandidate(
-        id=f"patch_{uuid.uuid4().hex[:12]}",
+        id=str(uuid.uuid4()),
         incident_id=incident_id,
         run_id=run.id,
         version=1,
@@ -80,13 +103,24 @@ async def _seed_validated_candidate(client: AsyncClient, db_session: AsyncSessio
         revision_validation_id=registered_revision.active_validation_id,
         revision_validation_epoch=registered_revision.validation_epoch,
         testing_run_id=f"test_{uuid.uuid4().hex[:12]}",
-        patch_hash="sha256:" + "a" * 64,
-        diff_content="--- a/src/example.py\n+++ b/src/example.py\n@@ -1 +1 @@\n-old\n+new\n",
+        patch_hash=patch_hash,
+        diff_artifact_id=artifact.id,
+        diff_content=diff,
         changed_files_json='["src/example.py"]',
         rationale="Test fixture",
         status="validated",
     )
     db_session.add(candidate)
+    db_session.add(
+        IncidentEvent(
+            incident_id=incident_id,
+            run_id=run.id,
+            event_type="validating",
+            actor_type="system",
+            actor_id="manager",
+            payload_json=json.dumps({"candidate_id": candidate.id, "version": 1, "patch_hash": patch_hash}),
+        )
+    )
     db_session.add(
         ValidationResult(
             candidate_id=candidate.id,
@@ -433,6 +467,7 @@ async def test_idempotency_key_replay(client: AsyncClient, db_session: AsyncSess
     # Should return exact cached decision
     assert decision1["id"] == decision2["id"]
     assert decision1["decided_at"] == decision2["decided_at"]
+    assert await db_session.scalar(select(func.count()).select_from(ApprovalDecision)) == 1
 
 
 async def test_stale_candidate_rejected(client: AsyncClient):

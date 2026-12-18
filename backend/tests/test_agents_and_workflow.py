@@ -215,7 +215,7 @@ async def test_repair_timeout_transitions_timed_out(db_session: AsyncSession, tm
 # ── Testing hardening ─────────────────────────────────────────────────────────
 
 
-async def test_testing_rejects_empty_checks_false_positive(db_session: AsyncSession, tmp_path):
+async def test_testing_rejects_empty_checks_false_positive(db_session: AsyncSession, tmp_path, legacy_repair_adapter):
     registry = get_registry()
     original = registry.get(AgentType.TESTING)
     try:
@@ -242,7 +242,7 @@ async def test_testing_rejects_empty_checks_false_positive(db_session: AsyncSess
         registry.register(original)
 
 
-async def test_testing_rejects_nonzero_exit_code(db_session: AsyncSession, tmp_path):
+async def test_testing_rejects_nonzero_exit_code(db_session: AsyncSession, tmp_path, legacy_repair_adapter):
     registry = get_registry()
     original = registry.get(AgentType.TESTING)
     try:
@@ -276,7 +276,7 @@ async def test_testing_rejects_nonzero_exit_code(db_session: AsyncSession, tmp_p
         registry.register(original)
 
 
-async def test_testing_timeout_transitions_timed_out(db_session: AsyncSession, tmp_path):
+async def test_testing_timeout_transitions_timed_out(db_session: AsyncSession, tmp_path, legacy_repair_adapter):
     registry = get_registry()
     original = registry.get(AgentType.TESTING)
     try:

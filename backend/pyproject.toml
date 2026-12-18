@@ -21,6 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+repair = ["groq>=1.7,<2"]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",
@@ -38,6 +39,9 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I"]
 ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "backend"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
