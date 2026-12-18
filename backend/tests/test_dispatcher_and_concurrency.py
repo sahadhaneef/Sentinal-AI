@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.agents.registry import AgentType, get_registry
 from app.core.errors import CandidateStaleError, ConflictError
 from app.core.security import check_idempotency, record_idempotency
 from app.db.models import (
@@ -21,10 +24,14 @@ from app.db.models import (
     DiagnosisProvenance,
     DiagnosisReviewDecision,
     Incident,
+    IncidentEvent,
     IncidentRun,
+    PatchCandidate,
+    ValidationResult,
     WorkflowJob,
 )
 from app.db.session import _enable_sqlite_foreign_keys
+from app.services import manager as manager_module
 from app.services.manager import ManagerAgent
 from app.workers.dispatcher import WorkflowDispatcher
 
@@ -1297,3 +1304,213 @@ async def test_valid_heartbeat_renewals_preserve_current_generation(db_session: 
     assert refreshed.lease_generation == 1
     assert refreshed.status == "running"
     assert refreshed.worker_id == "worker_heartbeat"
+
+
+@pytest.fixture
+async def leased_testing_case(tmp_path, legacy_repair_adapter):
+    engine, factory = await _make_file_session_factory(tmp_path)
+    try:
+        async with factory() as session:
+            incident, _, _, candidate = await _prepare_proposed_candidate(session, tmp_path)
+            dispatcher = WorkflowDispatcher("original-worker")
+            job = await dispatcher.enqueue_job(session, incident.id)
+            job.run_id = incident.active_run_id
+            await session.commit()
+            claimed = await dispatcher.claim_job(session, job_id=job.id)
+            assert claimed is not None
+            yield (
+                engine,
+                factory,
+                incident.id,
+                candidate.id,
+                incident.active_run_id,
+                job.id,
+                dispatcher,
+                claimed.lease_generation,
+            )
+    finally:
+        await engine.dispose()
+
+
+async def test_testing_lease_expires_while_waiting_for_write_guard(leased_testing_case, monkeypatch):
+    engine, factory, incident_id, candidate_id, run_id, job_id, dispatcher, generation = leased_testing_case
+    clock_before = datetime.now(UTC)
+    clock_now = clock_before
+
+    class AcceptanceClock:
+        @staticmethod
+        def now(tz):
+            return clock_now.astimezone(tz)
+
+    monkeypatch.setattr(manager_module, "datetime", AcceptanceClock)
+    invocation_id = uuid.uuid4()
+    monkeypatch.setattr(manager_module, "uuid", SimpleNamespace(uuid4=lambda: invocation_id))
+    registry = get_registry()
+    original = registry.get(AgentType.TESTING)
+    dispatched = asyncio.Event()
+    return_result = asyncio.Event()
+    attempting_guard = asyncio.Event()
+
+    class PausedTesting:
+        agent_type = AgentType.TESTING
+        timeout_seconds = original.timeout_seconds
+
+        async def execute(self, inp):
+            output = await original.execute(inp)
+            dispatched.set()
+            await return_result.wait()
+            return output
+
+    def observe_write(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE workflow_jobs"):
+            attempting_guard.set()
+
+    async def complete():
+        async with factory() as session:
+            with pytest.raises(ConflictError, match="lease lost, expired, or cancelled"):
+                await ManagerAgent(session).run_testing_stage(
+                    incident_id, job_id=job_id, lease_owner=dispatcher.worker_id, lease_generation=generation
+                )
+
+    registry.register(PausedTesting())
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            completion = tasks.create_task(complete())
+            await asyncio.wait_for(dispatched.wait(), timeout=5)
+            async with factory() as writer:
+                await writer.execute(
+                    update(WorkflowJob)
+                    .where(WorkflowJob.id == job_id)
+                    .values(lease_expires_at=clock_before + timedelta(seconds=1))
+                )
+                event.listen(engine.sync_engine, "before_cursor_execute", observe_write)
+                try:
+                    return_result.set()
+                    await asyncio.wait_for(attempting_guard.wait(), timeout=5)
+                    assert not completion.done()
+                    clock_now = clock_before + timedelta(seconds=2)
+                    await writer.commit()
+                finally:
+                    event.remove(engine.sync_engine, "before_cursor_execute", observe_write)
+    finally:
+        registry.register(original)
+
+    async with factory() as check:
+        candidate = await check.get(PatchCandidate, candidate_id)
+        run = await check.get(IncidentRun, run_id)
+        assert candidate.status == "proposed"
+        assert run.state == "validating"
+        assert await check.scalar(select(ValidationResult).where(ValidationResult.candidate_id == candidate_id)) is None
+        rejection = (
+            await check.scalars(
+                select(IncidentEvent).where(
+                    IncidentEvent.run_id == run_id, IncidentEvent.event_type == "testing_result_rejected"
+                )
+            )
+        ).one()
+        payload = json.loads(rejection.payload_json)
+        assert (payload["invocation_id"], payload["job_id"], payload["lease_generation"], payload["lease_owner"]) == (
+            str(invocation_id),
+            job_id,
+            generation,
+            dispatcher.worker_id,
+        )
+
+
+@pytest.mark.parametrize("same_worker", [False, True], ids=["different-workers", "same-worker"])
+async def test_concurrent_stale_testing_responses_preserve_accepted_evidence(
+    leased_testing_case, monkeypatch, same_worker
+):
+    _, factory, incident_id, candidate_id, run_id, job_id, first, initial_generation = leased_testing_case
+    second = first if same_worker else WorkflowDispatcher("second-worker")
+    current = first if same_worker else WorkflowDispatcher("current-worker")
+    workers = (first, second, current)
+    invocation_ids = [uuid.uuid4() for _ in workers]
+    invocation_sequence = iter(invocation_ids)
+    monkeypatch.setattr(manager_module, "uuid", SimpleNamespace(uuid4=lambda: next(invocation_sequence)))
+    registry = get_registry()
+    original = registry.get(AgentType.TESTING)
+    stale_dispatched = asyncio.Queue()
+    release_stale = asyncio.Event()
+    invocations = 0
+
+    class SequencedTesting:
+        agent_type = AgentType.TESTING
+        timeout_seconds = original.timeout_seconds
+
+        async def execute(self, inp):
+            nonlocal invocations
+            index = invocations
+            invocations += 1
+            output = await original.execute(inp)
+            output.data["environment_id"] = f"testing-invocation-{index}"
+            if index < 2:
+                stale_dispatched.put_nowait(index)
+                await release_stale.wait()
+            return output
+
+    async def reclaim(dispatcher):
+        async with factory() as session:
+            job = await session.get(WorkflowJob, job_id)
+            job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            await session.commit()
+            claimed = await dispatcher.claim_job(session, job_id=job_id)
+            assert claimed is not None and claimed.worker_id == dispatcher.worker_id
+            return claimed.lease_generation
+
+    async def run_testing(dispatcher, generation):
+        async with factory() as session:
+            return await ManagerAgent(session).run_testing_stage(
+                incident_id, job_id=job_id, lease_owner=dispatcher.worker_id, lease_generation=generation
+            )
+
+    async def stale_result(dispatcher, generation):
+        with pytest.raises(ConflictError, match="lease lost, expired, or cancelled"):
+            await run_testing(dispatcher, generation)
+
+    validations = select(ValidationResult).where(ValidationResult.candidate_id == candidate_id)
+    registry.register(SequencedTesting())
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(stale_result(first, initial_generation))
+            assert await asyncio.wait_for(stale_dispatched.get(), timeout=5) == 0
+            second_generation = await reclaim(second)
+            assert second_generation == initial_generation + 1
+            tasks.create_task(stale_result(second, second_generation))
+            assert await asyncio.wait_for(stale_dispatched.get(), timeout=5) == 1
+            current_generation = await reclaim(current)
+            assert current_generation == second_generation + 1
+            assert (await run_testing(current, current_generation))["all_passed"]
+            async with factory() as check:
+                accepted = (await check.scalars(validations)).one()
+                identity = (accepted.id, accepted.patch_hash, accepted.checks_json, accepted.environment_id)
+                assert accepted.status == "passed"
+                assert accepted.environment_id == "testing-invocation-2"
+            release_stale.set()
+    finally:
+        registry.register(original)
+
+    async with factory() as check:
+        accepted = (await check.scalars(validations)).one()
+        assert (accepted.id, accepted.patch_hash, accepted.checks_json, accepted.environment_id) == identity
+        assert accepted.status == "passed"
+        assert (await check.get(PatchCandidate, candidate_id)).status == "validated"
+        assert (await check.get(IncidentRun, run_id)).state == "awaiting_approval"
+        assert (await check.get(Incident, incident_id)).status == "awaiting_approval"
+        audit = (
+            await check.scalars(
+                select(IncidentEvent).where(
+                    IncidentEvent.run_id == run_id, IncidentEvent.event_type == "testing_result_rejected"
+                )
+            )
+        ).all()
+        payloads = [json.loads(row.payload_json) for row in audit]
+        assert len(payloads) == 2
+        assert all(payload["job_id"] == job_id and payload["candidate_id"] == candidate_id for payload in payloads)
+        assert {
+            (payload["invocation_id"], payload["lease_generation"], payload["lease_owner"], payload["attempt"])
+            for payload in payloads
+        } == {
+            (str(invocation_ids[0]), initial_generation, first.worker_id, 1),
+            (str(invocation_ids[1]), second_generation, second.worker_id, 2),
+        }

@@ -29,6 +29,7 @@ from app.db.models import (
     IncidentRun,
     PatchCandidate,
     RegisteredRevision,
+    Repository,
     ValidationResult,
 )
 from app.diagnosis.repository import ManagerDiagnosisStore, compute_diagnosis_result_sha256
@@ -420,6 +421,55 @@ class PassingRunner(RunnerDouble):
         output.data["status"] = "passed"
         output.data["checks"][0].update(status="passed", exit_code=0)
         return output
+
+
+@pytest.mark.parametrize("scope", ["repository", "revision"])
+async def test_verified_testing_rechecks_source_revocation_in_independent_session(
+    repair_case, db_session, db_engine, scope
+):
+    manager, registry, incident, _, _ = repair_case
+    incident_id, run_id = incident.id, incident.active_run_id
+    repository_id, revision_id = incident.repository_id, incident.revision_id
+    candidate_id = (await manager.run_repair_stage(incident_id))["candidate_id"]
+    factory = async_sessionmaker(db_engine, expire_on_commit=False, autoflush=False)
+
+    class RevokingRunner(PassingRunner):
+        async def execute(self, inp):
+            assert not db_session.in_transaction()
+            output = await super().execute(inp)
+            async with factory() as writer:
+                if scope == "repository":
+                    row = await writer.get(Repository, repository_id)
+                    row.status = "archived"
+                else:
+                    row = await writer.get(RegisteredRevision, revision_id)
+                    row.status = "revoked"
+                await writer.commit()
+            return output
+
+    registry.register(RevokingRunner())
+    outcome = await manager.run_testing_stage(incident_id)
+    assert outcome["status"] == "manual_review"
+    assert outcome["all_passed"] is False
+    async with factory() as reader:
+        candidate = await reader.get(PatchCandidate, candidate_id)
+        assert candidate.status == "stale"
+        assert (await reader.get(IncidentRun, run_id)).state == "manual_review"
+        assert (await reader.get(Incident, incident_id)).status == "manual_review"
+        assert (
+            await reader.scalars(select(ValidationResult).where(ValidationResult.candidate_id == candidate_id))
+        ).one().status == "rejected"
+        assert await reader.scalar(
+            select(IncidentEvent.id).where(
+                IncidentEvent.run_id == run_id, IncidentEvent.event_type == "testing_rejected_revoked"
+            )
+        )
+        with pytest.raises(ConflictError):
+            await ManagerAgent(reader).approve_candidate(
+                incident_id, candidate_id, candidate.patch_hash, REVISION, "approve", "reviewer", None
+            )
+    async with factory() as reader:
+        assert await reader.scalar(select(ApprovalDecision)) is None
 
 
 @pytest.mark.parametrize(
