@@ -234,8 +234,8 @@ async def _drive_trusted_workflow_to_patch_review(
                 "base_revision": candidate["base_revision"],
             },
         )
-        assert blocked_apply.status_code == 409
-        assert blocked_apply.json()["error"]["code"] == "APPROVAL_REQUIRED"
+        assert blocked_apply.status_code == 503
+        assert blocked_apply.json()["error"]["code"] == "CONTROLLED_APPLY_DISABLED"
 
         # Switch back to reviewer for explicit patch approval/rejection
         client.cookies.set("sentinel_session", create_session_token("demo_reviewer", role="reviewer"))
@@ -276,7 +276,7 @@ async def test_7_successful_validation(client: AsyncClient):
 async def test_8_human_approval(
     client: AsyncClient, db_session: AsyncSession, tmp_path, monkeypatch, legacy_repair_adapter
 ):
-    """Scenario 8: End-to-end Diagnosis -> Review -> Repair -> Testing -> Patch Approval -> Apply."""
+    """Scenario 8: approval succeeds while backend Controlled Apply remains disabled."""
     from app.core.security import create_session_token
 
     inc_id, decision, candidate, workspace = await _drive_trusted_workflow_to_patch_review(
@@ -304,13 +304,13 @@ async def test_8_human_approval(
             "base_revision": candidate["base_revision"],
         },
     )
-    assert applied.status_code == 200, applied.text
-    assert applied.json()["data"]["status"] == "resolved"
-    assert 'profile = payload.get("profile") or {}' in (workspace / "src" / "registration.py").read_text(
+    assert applied.status_code == 503, applied.text
+    assert applied.json()["error"]["code"] == "CONTROLLED_APPLY_DISABLED"
+    assert 'profile = payload.get("profile") or {}' not in (workspace / "src" / "registration.py").read_text(
         encoding="utf-8"
     )
     r_inc = await client.get(f"/api/v1/incidents/{inc_id}")
-    assert r_inc.json()["data"]["status"] in ("resolved", "reported")
+    assert r_inc.json()["data"]["status"] == "approved"
 
 
 async def test_9_human_rejection(
@@ -336,8 +336,8 @@ async def test_9_human_rejection(
             "base_revision": candidate["base_revision"],
         },
     )
-    assert blocked_apply.status_code == 409
-    assert blocked_apply.json()["error"]["code"] == "APPROVAL_REQUIRED"
+    assert blocked_apply.status_code == 503
+    assert blocked_apply.json()["error"]["code"] == "CONTROLLED_APPLY_DISABLED"
 
 
 async def test_11_unauthorized_approval_without_valid_candidate(client: AsyncClient):
@@ -370,8 +370,8 @@ async def test_12_unauthorized_patch_application_without_approval(client: AsyncC
             "base_revision": "abc123",
         },
     )
-    assert r.status_code == 409
-    assert r.json()["error"]["code"] in ("APPROVAL_REQUIRED", "CONFLICT", "NOT_FOUND")
+    assert r.status_code == 503
+    assert r.json()["error"]["code"] == "CONTROLLED_APPLY_DISABLED"
 
 
 async def test_patch_cannot_be_applied_without_explicit_approval(client: AsyncClient):
@@ -389,7 +389,7 @@ async def test_patch_cannot_be_applied_without_explicit_approval(client: AsyncCl
             "base_revision": "abc123",
         },
     )
-    assert r.status_code in (409, 404), (
+    assert r.status_code == 503 and r.json()["error"]["code"] == "CONTROLLED_APPLY_DISABLED", (
         f"Patch application MUST be blocked without explicit approval! Got {r.status_code}: {r.json()}"
     )
 

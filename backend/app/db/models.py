@@ -197,7 +197,10 @@ class Diagnosis(Base):
 
 class PatchCandidate(Base):
     __tablename__ = "patch_candidates"
-    __table_args__ = (Index("ix_candidates_incident_version", "incident_id", "version"),)
+    __table_args__ = (
+        Index("ix_candidates_incident_version", "incident_id", "version"),
+        Index("uq_candidate_testing_run", "testing_run_id", unique=True),
+    )
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
     incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id"), nullable=False)
@@ -206,6 +209,11 @@ class PatchCandidate(Base):
     base_revision: Mapped[str] = mapped_column(String, nullable=False)
     revision_id: Mapped[str | None] = mapped_column(String, nullable=True)
     snapshot_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_trust_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revision_validation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_validation_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    testing_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
     patch_hash: Mapped[str] = mapped_column(String, nullable=False)
     diff_artifact_id: Mapped[str | None] = mapped_column(String, nullable=True)
     diff_content: Mapped[str] = mapped_column(Text, default="")
@@ -232,12 +240,24 @@ class PatchCandidate(Base):
 
 class ValidationResult(Base):
     __tablename__ = "validation_results"
+    __table_args__ = (Index("uq_validation_testing_attempt", "testing_run_id", "testing_attempt_number", unique=True),)
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
     candidate_id: Mapped[str] = mapped_column(ForeignKey("patch_candidates.id"), nullable=False)
+    testing_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    workflow_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_trust_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revision_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_validation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_validation_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    testing_attempt_number: Mapped[int] = mapped_column(Integer, default=1)
+    is_final_attempt: Mapped[bool] = mapped_column(Boolean, default=True)
     patch_hash: Mapped[str] = mapped_column(String, nullable=False)
     status: Mapped[str] = mapped_column(String, default="not_run")  # passed|failed|error|timeout|not_run
     checks_json: Mapped[str] = mapped_column(Text, default="[]")
+    attempts_json: Mapped[str] = mapped_column(Text, default="[]")
     environment_id: Mapped[str] = mapped_column(String, default="")
     evidence_artifact_id: Mapped[str | None] = mapped_column(String, nullable=True)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
@@ -257,6 +277,14 @@ class ApprovalDecision(Base):
     candidate_id: Mapped[str] = mapped_column(ForeignKey("patch_candidates.id"), nullable=False)
     patch_hash: Mapped[str] = mapped_column(String, nullable=False)
     base_revision: Mapped[str] = mapped_column(String, nullable=False)
+    workflow_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    testing_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_trust_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revision_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_validation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_validation_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
     decision: Mapped[str] = mapped_column(String, nullable=False)  # approve|reject
     actor_id: Mapped[str] = mapped_column(String, nullable=False)
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -274,6 +302,14 @@ class ApplicationAttempt(Base):
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
     candidate_id: Mapped[str] = mapped_column(ForeignKey("patch_candidates.id"), nullable=False)
+    testing_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    workflow_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_trust_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revision_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_validation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_validation_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
     snapshot_ref: Mapped[str] = mapped_column(String, default="")
     before_revision: Mapped[str] = mapped_column(String, nullable=False)
     after_revision: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -434,6 +470,8 @@ class Repository(Base):
     application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
     slug: Mapped[str] = mapped_column(String, nullable=False)
     status: Mapped[str] = mapped_column(String, default="active")  # active|archived
+    trust_status: Mapped[str] = mapped_column(String, default="untrusted", server_default="untrusted")
+    trust_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=_now)
     updated_at: Mapped[datetime] = mapped_column(default=_now, onupdate=_now)
 
@@ -450,6 +488,7 @@ class RegisteredRevision(Base):
         ),
         Index("ix_registered_revisions_lookup", "application_id", "repository_id", "id"),
         Index("ix_registered_revisions_app_rev", "application_id", "repository_revision"),
+        Index("uq_registered_revision_active_validation", "active_validation_id", unique=True),
     )
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
@@ -461,6 +500,9 @@ class RegisteredRevision(Base):
     manifest_sha256: Mapped[str] = mapped_column(String, nullable=False)
     manifest_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String, default="active")  # active|revoked
+    validation_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    active_validation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    validation_trust_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=_now)
 
 
@@ -547,6 +589,9 @@ class DiagnosisInvocation(Base):
     revision_id: Mapped[str] = mapped_column(ForeignKey("registered_revisions.id"), nullable=False)
     repository_revision: Mapped[str] = mapped_column(String, nullable=False)
     snapshot_id: Mapped[str] = mapped_column(String, nullable=False)
+    repository_trust_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revision_validation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_validation_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
     attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String, nullable=False, unique=True)
     worker_kind: Mapped[str] = mapped_column(String, nullable=False)
@@ -582,6 +627,9 @@ class DiagnosisProvenance(Base):
     revision_id: Mapped[str] = mapped_column(String, nullable=False)
     repository_revision: Mapped[str] = mapped_column(String, nullable=False)
     snapshot_id: Mapped[str] = mapped_column(String, nullable=False)
+    repository_trust_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revision_validation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_validation_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
     manifest_artifact_id: Mapped[str] = mapped_column(String, nullable=False)
     manifest_sha256: Mapped[str] = mapped_column(String, nullable=False)
     provider: Mapped[str] = mapped_column(String, default="")
@@ -619,9 +667,49 @@ class DiagnosisReviewDecision(Base):
     diagnosis_id: Mapped[str] = mapped_column(ForeignKey("diagnoses.id"), nullable=False)
     repository_revision: Mapped[str] = mapped_column(String, nullable=False)
     diagnosis_sha256: Mapped[str] = mapped_column(String, nullable=False)
+    repository_trust_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revision_validation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    revision_validation_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
     decision: Mapped[str] = mapped_column(String, nullable=False)  # approve|reject|request_review
     actor_id: Mapped[str] = mapped_column(String, nullable=False)
     actor_role: Mapped[str] = mapped_column(String, nullable=False)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_final: Mapped[bool] = mapped_column(Boolean, default=False)
     decided_at: Mapped[datetime] = mapped_column(default=_now)
+
+
+class RepositoryTrustEvent(Base):
+    __tablename__ = "repository_trust_events"
+    __table_args__ = (Index("ix_repository_trust_events_repo_generation", "repository_id", "new_generation"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    repository_id: Mapped[str] = mapped_column(ForeignKey("repositories.id"), nullable=False)
+    prior_status: Mapped[str] = mapped_column(String, nullable=False)
+    new_status: Mapped[str] = mapped_column(String, nullable=False)
+    prior_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    new_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_type: Mapped[str] = mapped_column(String, nullable=False)
+    actor_id: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    occurred_at: Mapped[datetime] = mapped_column(default=_now)
+
+
+class RevisionValidationEvent(Base):
+    __tablename__ = "revision_validation_events"
+    __table_args__ = (
+        UniqueConstraint("revision_id", "validation_epoch", name="uq_revision_validation_epoch"),
+        Index("ix_revision_validation_pair", "revision_id", "snapshot_id", "validation_epoch"),
+        Index("uq_revision_validation_identity", "validation_id", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    revision_id: Mapped[str] = mapped_column(ForeignKey("registered_revisions.id"), nullable=False)
+    snapshot_id: Mapped[str] = mapped_column(String, nullable=False)
+    validation_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    validation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    repository_trust_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    event_type: Mapped[str] = mapped_column(String, nullable=False)
+    actor_id: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    manifest_sha256: Mapped[str] = mapped_column(String, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(default=_now)

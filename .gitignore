@@ -43,4 +43,5 @@ venv/
 *.sqlite
 *.sqlite3
 backend/sentinel.db
+backend/*.egg-info/
 

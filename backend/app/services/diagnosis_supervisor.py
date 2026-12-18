@@ -25,6 +25,7 @@ from ..db.models import (
     IncidentEvent,
     IncidentRun,
     RegisteredRevision,
+    Repository,
     WorkflowJob,
 )
 from ..diagnosis.contracts import (
@@ -47,6 +48,7 @@ from ..diagnosis.worker import (
     TrustedDiagnosisWorker,
 )
 from ..services.blob_store import ContentAddressedBlobStore
+from ..trust.contracts import TrustContextDTO
 
 logger = get_logger(__name__)
 
@@ -78,12 +80,18 @@ class DiagnosisSupervisor:
 
         if incident.revision_id and incident.repository_id:
             reg = await self.session.scalar(
-                select(RegisteredRevision).where(
+                select(RegisteredRevision)
+                .join(Repository, Repository.id == RegisteredRevision.repository_id)
+                .where(
                     RegisteredRevision.id == incident.revision_id,
                     RegisteredRevision.application_id == incident.application_id,
                     RegisteredRevision.repository_id == incident.repository_id,
                     RegisteredRevision.repository_revision == rev_str,
                     RegisteredRevision.status == "active",
+                    RegisteredRevision.active_validation_id.is_not(None),
+                    Repository.trust_status == "active",
+                    Repository.trust_generation.is_not(None),
+                    RegisteredRevision.validation_trust_generation == Repository.trust_generation,
                 )
             )
             if reg is None:
@@ -94,10 +102,16 @@ class DiagnosisSupervisor:
 
         matches = (
             await self.session.scalars(
-                select(RegisteredRevision).where(
+                select(RegisteredRevision)
+                .join(Repository, Repository.id == RegisteredRevision.repository_id)
+                .where(
                     RegisteredRevision.application_id == incident.application_id,
                     RegisteredRevision.repository_revision == rev_str,
                     RegisteredRevision.status == "active",
+                    RegisteredRevision.active_validation_id.is_not(None),
+                    Repository.trust_status == "active",
+                    Repository.trust_generation.is_not(None),
+                    RegisteredRevision.validation_trust_generation == Repository.trust_generation,
                 )
             )
         ).all()
@@ -156,6 +170,50 @@ class DiagnosisSupervisor:
                 return self._to_admission_dto(existing_idem)
 
         reg = await self.resolve_incident_registration(incident)
+        repo = await self.session.get(Repository, reg.repository_id)
+        if (
+            repo is None
+            or repo.trust_status != "active"
+            or repo.trust_generation is None
+            or reg.active_validation_id is None
+            or reg.validation_epoch is None
+            or reg.validation_trust_generation != repo.trust_generation
+        ):
+            raise ConflictError("Repository trust context or revision validation is missing or stale.")
+        trust_context = TrustContextDTO(
+            application_id=reg.application_id,
+            repository_id=reg.repository_id,
+            repository_trust_generation=repo.trust_generation,
+            revision_id=reg.id,
+            repository_revision=reg.repository_revision,
+            snapshot_id=reg.snapshot_id,
+            revision_validation_id=reg.active_validation_id,
+            revision_validation_epoch=reg.validation_epoch,
+        )
+        repo_guard = await self.session.execute(
+            update(Repository)
+            .where(
+                Repository.id == repo.id,
+                Repository.trust_status == "active",
+                Repository.trust_generation == trust_context.repository_trust_generation,
+            )
+            .values(updated_at=Repository.updated_at)
+        )
+        revision_guard = await self.session.execute(
+            update(RegisteredRevision)
+            .where(
+                RegisteredRevision.id == reg.id,
+                RegisteredRevision.snapshot_id == reg.snapshot_id,
+                RegisteredRevision.status == "active",
+                RegisteredRevision.active_validation_id == trust_context.revision_validation_id,
+                RegisteredRevision.validation_epoch == trust_context.revision_validation_epoch,
+                RegisteredRevision.validation_trust_generation == trust_context.repository_trust_generation,
+            )
+            .values(status=RegisteredRevision.status)
+        )
+        if repo_guard.rowcount != 1 or revision_guard.rowcount != 1:
+            await self.session.rollback()
+            raise ConflictError("Trust context changed before Diagnosis admission.")
         now = datetime.now(UTC)
         settings = get_settings()
         stage_deadline = _ensure_aware_utc(
@@ -209,6 +267,9 @@ class DiagnosisSupervisor:
             revision_id=reg.id,
             repository_revision=reg.repository_revision,
             snapshot_id=reg.snapshot_id,
+            repository_trust_generation=trust_context.repository_trust_generation,
+            revision_validation_id=trust_context.revision_validation_id,
+            revision_validation_epoch=trust_context.revision_validation_epoch,
             attempt_number=attempt_number,
             idempotency_key=idem,
             worker_kind=worker_kind,
@@ -278,6 +339,9 @@ class DiagnosisSupervisor:
             revision_id=inv.revision_id,
             repository_revision=inv.repository_revision,
             snapshot_id=inv.snapshot_id,
+            repository_trust_generation=inv.repository_trust_generation,
+            revision_validation_id=inv.revision_validation_id,
+            revision_validation_epoch=inv.revision_validation_epoch,
             attempt_number=inv.attempt_number,
             invocation_id=inv.invocation_id,
             idempotency_key=inv.idempotency_key,
@@ -329,7 +393,7 @@ class DiagnosisSupervisor:
             return False
 
         if job_id is not None:
-            if lease_owner is None:
+            if lease_owner is None or lease_generation is None:
                 return False
             job = await self.session.scalar(select(WorkflowJob).where(WorkflowJob.id == job_id))
             if (
@@ -339,7 +403,7 @@ class DiagnosisSupervisor:
                 or job.worker_id != lease_owner
                 or job.lease_expires_at is None
                 or _ensure_aware_utc(job.lease_expires_at) <= now
-                or (lease_generation is not None and job.lease_generation != lease_generation)
+                or job.lease_generation != lease_generation
             ):
                 return False
 
@@ -524,6 +588,16 @@ class DiagnosisSupervisor:
             or outcome.application_id != admission.application_id
             or outcome.repository_revision != admission.repository_revision
             or outcome.snapshot_id != admission.snapshot_id
+            or outcome.invocation_id != admission.invocation_id
+            or outcome.execution_id != admission.execution_id
+            or outcome.trust_context.repository_trust_generation != admission.repository_trust_generation
+            or outcome.trust_context.revision_validation_id != admission.revision_validation_id
+            or outcome.trust_context.revision_validation_epoch != admission.revision_validation_epoch
+            or outcome.trust_context.repository_id != admission.repository_id
+            or outcome.trust_context.revision_id != admission.revision_id
+            or outcome.trust_context.application_id != admission.application_id
+            or outcome.trust_context.repository_revision != admission.repository_revision
+            or outcome.trust_context.snapshot_id != admission.snapshot_id
         ):
             raise ConflictError("Diagnosis outcome scope does not match trusted admission.")
 
@@ -570,6 +644,9 @@ class DiagnosisSupervisor:
                     DiagnosisInvocation.revision_id == admission.revision_id,
                     DiagnosisInvocation.repository_revision == admission.repository_revision,
                     DiagnosisInvocation.snapshot_id == admission.snapshot_id,
+                    DiagnosisInvocation.repository_trust_generation == admission.repository_trust_generation,
+                    DiagnosisInvocation.revision_validation_id == admission.revision_validation_id,
+                    DiagnosisInvocation.revision_validation_epoch == admission.revision_validation_epoch,
                     DiagnosisInvocation.attempt_number == admission.attempt_number,
                     DiagnosisInvocation.is_current.is_(True),
                     DiagnosisInvocation.cancel_requested.is_(False),
@@ -589,8 +666,10 @@ class DiagnosisSupervisor:
 
             # 2. Lease fence check if dispatched by WorkflowDispatcher
             if job_id is not None:
-                if lease_owner is None:
-                    raise ConflictError("WorkflowJob lease_owner is required when job_id is supplied.")
+                if lease_owner is None or lease_generation is None:
+                    raise ConflictError(
+                        "WorkflowJob lease_owner and lease_generation are required when job_id is supplied."
+                    )
                 job_conditions = [
                     WorkflowJob.id == job_id,
                     WorkflowJob.cancel_requested.is_(False),
@@ -598,18 +677,47 @@ class DiagnosisSupervisor:
                     WorkflowJob.worker_id == lease_owner,
                     WorkflowJob.lease_expires_at.is_not(None),
                 ]
-                if lease_generation is not None:
-                    job_conditions.append(WorkflowJob.lease_generation == lease_generation)
+                job_conditions.append(WorkflowJob.lease_generation == lease_generation)
                 job_cas = await self.session.execute(update(WorkflowJob).where(*job_conditions).values(updated_at=now))
                 if job_cas.rowcount != 1:
                     raise ConflictError("WorkflowJob lease lost or cancelled before Diagnosis acceptance.")
-                job_row = await self.session.scalar(select(WorkflowJob).where(WorkflowJob.id == job_id))
-                if (
-                    job_row is None
-                    or job_row.lease_expires_at is None
-                    or _ensure_aware_utc(job_row.lease_expires_at) <= now
-                ):
+                lease_expires_at = await self.session.scalar(
+                    select(WorkflowJob.lease_expires_at).where(WorkflowJob.id == job_id)
+                )
+                if lease_expires_at is None or _ensure_aware_utc(lease_expires_at) <= now:
                     raise ConflictError("WorkflowJob lease expired before Diagnosis acceptance.")
+
+            # Serialize acceptance with revision revocation. This no-op UPDATE
+            # on both authority rows serializes acceptance with repo and pair revocation.
+            repo_cas = await self.session.execute(
+                update(Repository)
+                .where(
+                    Repository.id == admission.repository_id,
+                    Repository.application_id == admission.application_id,
+                    Repository.trust_status == "active",
+                    Repository.trust_generation == admission.repository_trust_generation,
+                )
+                .values(updated_at=Repository.updated_at)
+            )
+            if repo_cas.rowcount != 1:
+                raise ConflictError("Repository trust changed before Diagnosis acceptance.")
+            revision_cas = await self.session.execute(
+                update(RegisteredRevision)
+                .where(
+                    RegisteredRevision.id == admission.revision_id,
+                    RegisteredRevision.application_id == admission.application_id,
+                    RegisteredRevision.repository_id == admission.repository_id,
+                    RegisteredRevision.repository_revision == admission.repository_revision,
+                    RegisteredRevision.snapshot_id == admission.snapshot_id,
+                    RegisteredRevision.status == "active",
+                    RegisteredRevision.active_validation_id == admission.revision_validation_id,
+                    RegisteredRevision.validation_epoch == admission.revision_validation_epoch,
+                    RegisteredRevision.validation_trust_generation == admission.repository_trust_generation,
+                )
+                .values(status=RegisteredRevision.status)
+            )
+            if revision_cas.rowcount != 1:
+                raise ConflictError("Registered revision was revoked or superseded before Diagnosis acceptance.")
 
             # 3. Conditional CAS on active IncidentRun and Incident
             run_values: dict[str, Any] = {"state": target_state}
@@ -676,6 +784,9 @@ class DiagnosisSupervisor:
                 revision_id=admission.revision_id,
                 repository_revision=admission.repository_revision,
                 snapshot_id=admission.snapshot_id,
+                repository_trust_generation=admission.repository_trust_generation,
+                revision_validation_id=admission.revision_validation_id,
+                revision_validation_epoch=admission.revision_validation_epoch,
                 manifest_artifact_id=manifest_artifact_id,
                 manifest_sha256=manifest_sha256,
                 provider=outcome.provider,
@@ -1001,7 +1112,7 @@ class DiagnosisSupervisor:
                         context,
                         request_timeout_seconds=min(llm_request_timeout, remaining),
                     ),
-                    timeout=min(llm_request_timeout, remaining),
+                    timeout=remaining,
                 )
             except asyncio.CancelledError:
                 await self.mark_invocation_failed(
@@ -1013,19 +1124,46 @@ class DiagnosisSupervisor:
                 )
                 raise
             except TimeoutError:
-                duration_ms = int((datetime.now(UTC) - started).total_seconds() * 1000)
-                await self.mark_invocation_failed(
-                    admission,
-                    status="timed_out",
-                    failure_kind=DiagnosisFailureKind.DEADLINE,
-                    error_message="Diagnosis worker exceeded stage deadline.",
-                    duration_ms=duration_ms,
-                )
-                return await self._transition_failure_state(
-                    admission,
-                    target_state="timed_out",
-                    reason="Diagnosis worker request or total stage deadline expired.",
-                )
+                if monotonic() < deadline_monotonic:
+                    outcome = TrustedDiagnosisOutcome(
+                        status="manual_review",
+                        outcome="manual_review",
+                        incident_id=admission.incident_id,
+                        run_id=admission.run_id,
+                        application_id=admission.application_id,
+                        repository_revision=admission.repository_revision,
+                        snapshot_id=admission.snapshot_id,
+                        invocation_id=admission.invocation_id,
+                        execution_id=admission.execution_id,
+                        trust_context=TrustContextDTO(
+                            application_id=admission.application_id,
+                            repository_id=admission.repository_id,
+                            repository_trust_generation=admission.repository_trust_generation,
+                            revision_id=admission.revision_id,
+                            repository_revision=admission.repository_revision,
+                            snapshot_id=admission.snapshot_id,
+                            revision_validation_id=admission.revision_validation_id,
+                            revision_validation_epoch=admission.revision_validation_epoch,
+                        ),
+                        failure_kind=DiagnosisFailureKind.PROVIDER_TIMEOUT,
+                        error_code="PROVIDER_TIMEOUT",
+                        error_message="Diagnosis provider timed out before the stage deadline.",
+                        duration_ms=int((datetime.now(UTC) - started).total_seconds() * 1000),
+                    )
+                else:
+                    duration_ms = int((datetime.now(UTC) - started).total_seconds() * 1000)
+                    await self.mark_invocation_failed(
+                        admission,
+                        status="timed_out",
+                        failure_kind=DiagnosisFailureKind.DEADLINE,
+                        error_message="Diagnosis worker exceeded stage deadline.",
+                        duration_ms=duration_ms,
+                    )
+                    return await self._transition_failure_state(
+                        admission,
+                        target_state="timed_out",
+                        reason="Diagnosis stage deadline expired during worker execution.",
+                    )
             except Exception as exc:
                 duration_ms = int((datetime.now(UTC) - started).total_seconds() * 1000)
                 await self.mark_invocation_failed(
@@ -1175,6 +1313,52 @@ class DiagnosisSupervisor:
                     target_state="timed_out",
                     reason="Diagnosis stage deadline expired during result acceptance.",
                 )
+            except ConflictError as exc:
+                await self.session.rollback()
+                reason = str(exc)
+                failure_kind = (
+                    DiagnosisFailureKind.REVISION if "Registered revision" in reason else DiagnosisFailureKind.CONFLICT
+                )
+                await self.mark_invocation_failed(
+                    admission,
+                    status="failed",
+                    failure_kind=failure_kind,
+                    error_code=(
+                        "REGISTERED_REVISION_INACTIVE"
+                        if failure_kind == DiagnosisFailureKind.REVISION
+                        else "ACCEPTANCE_FENCE_REJECTED"
+                    ),
+                    error_message=reason,
+                    duration_ms=outcome.duration_ms,
+                )
+                self.session.add(
+                    IncidentEvent(
+                        incident_id=admission.incident_id,
+                        run_id=admission.run_id,
+                        event_type="diagnosis_result_rejected",
+                        actor_type="system",
+                        actor_id="manager",
+                        payload_json=json.dumps(
+                            {
+                                "invocation_id": admission.invocation_id,
+                                "execution_id": admission.execution_id,
+                                "attempt_number": admission.attempt_number,
+                                "job_id": job_id,
+                                "lease_owner": lease_owner,
+                                "lease_generation": lease_generation,
+                                "failure_kind": failure_kind.value,
+                                "reason": reason,
+                            }
+                        ),
+                    )
+                )
+                await self.session.commit()
+                return {
+                    "stage": "diagnosing",
+                    "status": "rejected",
+                    "reason": reason,
+                    "invocation_id": admission.invocation_id,
+                }
             return {
                 "stage": "diagnosing",
                 "status": "awaiting_diagnosis_review" if diag.status == "completed" else "manual_review",

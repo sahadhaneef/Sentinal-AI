@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -13,6 +12,7 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..agents.registry import AgentInput, AgentOutput, AgentProtocol, AgentStatus, AgentType
+from ..trust.contracts import TrustContextDTO
 from .contracts import (
     AuthoritativeArtifactMetadataReader,
     EvidenceCitationDTO,
@@ -92,6 +92,9 @@ class TrustedDiagnosisOutcome(BaseModel):
     application_id: str
     repository_revision: str
     snapshot_id: str
+    invocation_id: str
+    execution_id: str
+    trust_context: TrustContextDTO
     hypothesis: str = ""
     confidence_label: Literal["low", "medium", "high"] = "low"
     uncertainty: str = ""
@@ -175,7 +178,9 @@ class ExternalDiagnosisWorkerAdapter:
             context,
             **({"request_timeout_seconds": timeout} if supports_timeout else {}),
         )
-        raw = await asyncio.wait_for(request, timeout=timeout) if timeout is not None else await request
+        # Provider timeout is configuration. The supervisor owns the total
+        # invocation deadline around this complete worker call.
+        raw = await request
         elapsed_ms = max(0, int((monotonic() - started) * 1000))
         if isinstance(raw, TrustedDiagnosisOutcome):
             return raw
@@ -211,6 +216,18 @@ def _translate_worker_outcome(
             application_id=admission.application_id,
             repository_revision=admission.repository_revision,
             snapshot_id=admission.snapshot_id,
+            invocation_id=admission.invocation_id,
+            execution_id=admission.execution_id,
+            trust_context=TrustContextDTO(
+                application_id=admission.application_id,
+                repository_id=admission.repository_id,
+                repository_trust_generation=admission.repository_trust_generation,
+                revision_id=admission.revision_id,
+                repository_revision=admission.repository_revision,
+                snapshot_id=admission.snapshot_id,
+                revision_validation_id=admission.revision_validation_id,
+                revision_validation_epoch=admission.revision_validation_epoch,
+            ),
             failure_kind=failure_kind or DiagnosisFailureKind.WORKER,
             error_code=(failure_kind.value if failure_kind else DiagnosisFailureKind.WORKER.value).upper(),
             error_message="Diagnosis worker failed without producing an output.",
@@ -246,6 +263,18 @@ def _translate_worker_outcome(
         application_id=result.application_id,
         repository_revision=result.input_revision,
         snapshot_id=admission.snapshot_id,
+        invocation_id=admission.invocation_id,
+        execution_id=admission.execution_id,
+        trust_context=TrustContextDTO(
+            application_id=admission.application_id,
+            repository_id=admission.repository_id,
+            repository_trust_generation=admission.repository_trust_generation,
+            revision_id=admission.revision_id,
+            repository_revision=admission.repository_revision,
+            snapshot_id=admission.snapshot_id,
+            revision_validation_id=admission.revision_validation_id,
+            revision_validation_epoch=admission.revision_validation_epoch,
+        ),
         hypothesis=result.hypothesis,
         confidence_label=result.confidence_label,
         uncertainty=result.uncertainty,
@@ -331,11 +360,7 @@ class RegisteredDiagnosisAgent(AgentProtocol):
                 context,
                 **({"request_timeout_seconds": request_timeout_seconds} if supports_timeout else {}),
             )
-            outcome = (
-                await asyncio.wait_for(request, timeout=request_timeout_seconds)
-                if request_timeout_seconds
-                else await request
-            )
+            outcome = await request
             self._status = AgentStatus.ERROR if outcome.failure_kind else AgentStatus.COMPLETED
             self._last_activity = f"Completed invocation {admission.invocation_id} for {admission.incident_id}"
             return outcome

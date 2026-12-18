@@ -217,9 +217,14 @@ class RepairAgentStub(_StubAgent):
         return AgentOutput(
             success=True,
             data={
-                "stub": True,
                 "diff": diff,
                 "patch_hash": patch_hash,
+                "candidate_id": inp.extra.get("candidate_id"),
+                "repair_invocation_id": inp.extra.get("repair_invocation_id"),
+                "incident_id": inp.incident_id,
+                "workflow_run_id": inp.run_id,
+                "testing_run_id": inp.extra.get("testing_run_id"),
+                "trust_context": inp.extra.get("trust_context"),
                 "changed_files": ["src/registration.py"],
                 "rationale": "[STUB] Guard missing profile. Replace with Yadhulakshmi's implementation.",
                 "base_revision": inp.repository_revision,
@@ -242,8 +247,18 @@ class TestingAgentStub(_StubAgent):
         return AgentOutput(
             success=True,
             data={
-                "stub": True,
+                "testing_invocation_id": inp.extra.get("testing_invocation_id"),
+                "incident_id": inp.incident_id,
+                "workflow_run_id": inp.run_id,
+                "testing_run_id": inp.extra.get("testing_run_id"),
+                "candidate_id": candidate_id,
+                "patch_hash": inp.extra.get("patch_hash"),
+                "base_revision": inp.extra.get("base_revision"),
+                "trust_context": inp.extra.get("trust_context"),
                 "status": "passed",
+                "testing_attempt_number": 1,
+                "is_final_attempt": True,
+                "attempts": [],
                 "checks": [
                     {
                         "name": "registration_reproduction",

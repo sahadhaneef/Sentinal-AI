@@ -194,3 +194,21 @@ has no schema change and required no additional migration check.
 Remaining limits: real external Diagnosis/LLM provider timeout enforcement and
 Live Code RAG operation are unverified; database concurrency testing is
 SQLite-based and does not establish behavior on other database engines.
+
+## Final verification addendum (2026-12-16)
+
+The published corrective candidate is `0319cdc32e7902fa0c0b248a827b53b50879c7c7`. Its detached Windows Python 3.12 full backend suite passed (**155 passed**); focused supervisor and dispatcher/concurrency suites passed (**52 passed**); migration regressions passed (**4 passed**); Ruff lint passed. A follow-up adds a fail-closed Diagnosis review check when the registered source revision is revoked after worker acceptance and formats the candidate's changed Python files. Final post-follow-up validation is recorded in the status and integration handoff documents.
+
+Acceptance and revocation are ordered transactionally through a conditional update of the same `RegisteredRevision` row. If revocation commits first, acceptance fails. If acceptance commits first, review and Repair each recheck registration before progressing. A new regression uses a separate database session to revoke after acceptance and verifies review fails without changing the awaiting-review workflow or creating a review decision. Existing tests also cover revocation during worker execution, missing/outdated lease generation, expired/reclaimed leases, stale results, audit retention and unchanged workflow state on rejection.
+
+The Manager's original stage deadline governs the outer worker wait and stays unchanged across retries. Manager passes `request_timeout_seconds` separately. Only one eligible transient retry is allowed while the original deadline remains; cancellation, superseded execution and total-stage expiry are not retried. The provider socket/request cap is not a strict complete HTTP request duration. The integrated Diagnosis worker bridge remains unverified.
+
+Linux verification could not run because WSL is not installed. No D4C.2/D4C.3 work or joint integration branch was started.
+
+### Final post-correction results (2026-12-16)
+
+- Shared-worktree full backend suite: **159 passed**; focused supervisor plus dispatcher/concurrency suites: **56 passed**; migration tests: **4 passed**.
+- Ruff lint passed; changed Python format check passed (**5 files already formatted**); `git diff --check` passed.
+- Disposable SQLite Alembic upgrade reached `a7c3e91f4b02`; `alembic check` reported no new operations. The disposable DB was removed.
+- The acceptance fence now rereads the persisted lease-expiry column instead of relying on a possibly cached ORM instance. Expiry, reclamation and missing generation at acceptance are rejected; each rejected result records invocation failure and `diagnosis_result_rejected` evidence without changing active run/incident state. Revision revocation is serialized against acceptance and review; revocation after acceptance prevents review approval, and Repair rechecks before dispatch.
+- Linux run unavailable (WSL not installed). Actual integrated Diagnosis worker/provider behavior and non-SQLite locking remain limitations.

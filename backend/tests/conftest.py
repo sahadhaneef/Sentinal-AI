@@ -113,6 +113,17 @@ def legacy_repair_adapter():
                 success=True,
                 data={
                     "diff": diff,
+                    **{
+                        key: inp.extra[key]
+                        for key in (
+                            "candidate_id",
+                            "repair_invocation_id",
+                            "incident_id",
+                            "workflow_run_id",
+                            "testing_run_id",
+                            "trust_context",
+                        )
+                    },
                     "patch_hash": compute_patch_hash(diff),
                     "changed_files": ["src/registration.py"],
                     "rationale": "Guard a missing profile in the isolated test workspace.",

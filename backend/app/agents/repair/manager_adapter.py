@@ -3,7 +3,8 @@
 from importlib import import_module
 from time import monotonic
 
-from ...services.repair_snapshot import SnapshotPolicy
+from ...services.repair_snapshot import RepairSnapshotScope, SnapshotPolicy
+from ...trust.contracts import RepairCandidateDTO, RepairDispatchDTO, TrustContextDTO
 from ..registry import AgentInput, AgentOutput, AgentProtocol, AgentType, get_registry
 from .integrity import SnapshotError, TrustedSnapshot
 from .models import RepairError, RepairRequest
@@ -63,6 +64,42 @@ class RegisteredRepairAgent(AgentProtocol):
             != (inp.incident_id, inp.run_id, inp.repository_revision)
         ):
             return AgentOutput(success=False, error="INVALID_INPUT: Repair handoff is incomplete.")
+        try:
+            dispatch = RepairDispatchDTO.model_validate(
+                {key: inp.extra.get(key) for key in RepairDispatchDTO.model_fields}
+            )
+        except ValueError:
+            return AgentOutput(success=False, error="INVALID_INPUT: Repair dispatch identity is invalid.")
+        bound_trust = inp.extra.get("repair_snapshot_trust")
+        scope = inp.extra.get("repair_snapshot_scope")
+        if (
+            not isinstance(bound_trust, TrustContextDTO)
+            or bound_trust != dispatch.trust_context
+            or not isinstance(scope, RepairSnapshotScope)
+            or (
+                scope.application_id,
+                scope.repository_id,
+                scope.revision_id,
+                scope.repository_revision,
+                scope.snapshot_id,
+                scope.incident_id,
+                scope.run_id,
+            )
+            != (
+                bound_trust.application_id,
+                bound_trust.repository_id,
+                bound_trust.revision_id,
+                bound_trust.repository_revision,
+                bound_trust.snapshot_id,
+                dispatch.incident_id,
+                dispatch.workflow_run_id,
+            )
+            or dispatch.incident_id != request.incident_id
+            or dispatch.workflow_run_id != request.run_id
+            or bound_trust.application_id != request.application_id
+            or bound_trust.repository_revision != snapshot.base_revision
+        ):
+            return AgentOutput(success=False, error="INVALID_INPUT: Repair trust scope is inconsistent.")
         result = await RepairAgentService(self._provider, snapshot_resolver=_DetachedResolver(snapshot)).propose(
             request
         )
@@ -73,4 +110,12 @@ class RegisteredRepairAgent(AgentProtocol):
             return AgentOutput(
                 success=False, error="INVALID_PROPOSAL: Repair verification required.", duration_ms=elapsed
             )
-        return AgentOutput(success=True, data=result.model_dump(mode="json", exclude={"kind"}), duration_ms=elapsed)
+        candidate = RepairCandidateDTO(
+            **dispatch.model_dump(exclude={"accepted_diagnosis_id", "diagnosis_sha256"}),
+            patch_hash=result.patch_hash,
+            base_revision=result.base_revision,
+            diff=result.diff,
+            changed_files=list(result.changed_files),
+            rationale=result.rationale,
+        )
+        return AgentOutput(success=True, data=candidate.model_dump(mode="json"), duration_ms=elapsed)

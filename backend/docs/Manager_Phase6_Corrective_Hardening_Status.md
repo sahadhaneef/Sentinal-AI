@@ -426,3 +426,22 @@ Diagnosis provider/Live Code RAG integration remains external and unverified.
   tracked files; `docs/Manager_Phase6_Corrective_Hardening_Status.md` was
   already modified before the corrective changes. None of the changed Python
   files require formatting. No unrelated files were reformatted.
+
+## Final Phase 6 verification (2026-12-16)
+
+Candidate preserved: `0319cdc32e7902fa0c0b248a827b53b50879c7c7`. Exact-candidate Windows Python 3.12 verification in a detached worktree completed the full backend suite (**155 passed**), focused supervisor plus dispatcher/concurrency suites (**52 passed**), migration regressions (**4 passed**) and Ruff lint. Ruff formatting initially identified four committed Python files; the follow-up formats those files and adds the revision-revocation review fence plus regression coverage. The final post-follow-up suite and schema checks are recorded below after rerun.
+
+The acceptance/revocation order is a conditional write to the same registered revision row in the transaction. If revocation wins, acceptance fails closed. If acceptance wins, later review serializes on that row and Repair rechecks the active registration before dispatch. A result rejected at acceptance records invocation failure and an incident event, without changing active workflow state. Independent-session tests use SQLite; production-database lock behavior is unverified.
+
+Worker bridge contract: keep the original absolute stage deadline across retries and use it for Manager's outer remaining-time wait. Pass `request_timeout_seconds` separately as the provider socket/request cap. Retry at most once, only for an eligible transient failure and before total-stage expiry. Do not retry cancellation or superseded execution. The provider socket timeout does not guarantee a strict complete HTTP request duration. The actual integrated worker bridge remains outside this correction.
+
+Linux Python 3.12 verification was unavailable because WSL is not installed. No D4C.2/D4C.3 work or joint integration branch was started.
+
+### Final post-correction results (2026-12-16)
+
+- Shared-worktree full backend suite: **159 passed**. The run includes the pre-existing local Manager/concurrency edits and the Phase 6 follow-up.
+- Focused Diagnosis supervisor plus dispatcher/concurrency suites: **56 passed**; direct Phase 6 migration tests: **4 passed**.
+- Ruff lint: passed. Ruff format check: **5 changed Python files already formatted**. `git diff --check`: passed.
+- Disposable SQLite `alembic upgrade head`: passed through `a7c3e91f4b02`; `alembic check`: **No new upgrade operations detected**. The disposable database was removed.
+- New authoritative-boundary tests reject missing generation, expired lease, reclaimed generation, and registered revision revocation; rejection audit is retained and run/incident remain in their current `diagnosing` state. A post-acceptance revocation blocks review approval.
+- Linux verification remains unavailable because WSL is not installed. The integrated Diagnosis adapter/provider and non-SQLite production locking remain unverified.

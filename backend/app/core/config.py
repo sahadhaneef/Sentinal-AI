@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     diagnosis_worker_entrypoint: str | None = None
     repair_snapshot_policy_entrypoint: str | None = None
     require_trusted_diagnosis: bool = False
+    controlled_apply_enabled: bool = False
 
     agent_timeout_seconds: int = 120
     diagnosis_stage_timeout_seconds: int = 120
