@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.config import get_settings
 from ..core.errors import CandidateStaleError, ForbiddenError, ValidationError
 from ..core.logging import get_logger
-from ..db.models import ApplicationAttempt, VerificationResult
+from ..db.models import ApplicationAttempt, Artifact, VerificationResult
 from ..diagnosis.contracts import validate_manifest_path
 
 if TYPE_CHECKING:
@@ -362,6 +362,28 @@ class PatchApplicationService:
 
             exit_code, test_output, checks, duration_ms = await self.execute_verification_tests()
 
+            # Persist real verification Artifact record in DB
+            evidence_payload = json.dumps(
+                {
+                    "candidate_id": candidate.id,
+                    "attempt_id": attempt.id,
+                    "exit_code": exit_code,
+                    "checks": checks,
+                    "output_excerpt": test_output[:1000],
+                }
+            )
+            evidence_bytes = evidence_payload.encode("utf-8")
+            verification_artifact = Artifact(
+                kind="verification",
+                storage_key=f"verify_{candidate.id}_{attempt.id[:8]}",
+                sha256=hashlib.sha256(evidence_bytes).hexdigest(),
+                content_type="application/json",
+                size_bytes=len(evidence_bytes),
+                content=evidence_payload,
+            )
+            self.session.add(verification_artifact)
+            await self.session.flush()
+
             # Record verification result in DB
             verification = VerificationResult(
                 application_attempt_id=attempt.id,
@@ -377,7 +399,7 @@ class PatchApplicationService:
                         )
                     }
                 ),
-                evidence_artifact_id=f"verify_{candidate.id}",
+                evidence_artifact_id=verification_artifact.id,
             )
             self.session.add(verification)
 

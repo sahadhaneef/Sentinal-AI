@@ -111,6 +111,11 @@ class ManagerAgent:
 
     # ?? Incident Management ???????????????????????????????????????????????????
 
+    async def ingest_application_log(self, raw_log: dict[str, Any]) -> tuple[Incident | None, bool]:
+        """Validate and ingest a raw application log via the registered MonitoringAgentAdapter."""
+        adapter = self.registry.get(AgentType.MONITORING)
+        return await adapter.ingest_log(raw_log, self)
+
     async def create_or_deduplicate_incident(
         self,
         application_id: str,
@@ -1064,35 +1069,132 @@ class ManagerAgent:
     async def run_reporting_stage(self, incident_id: str, outcome: str, actor_id: str = "manager") -> dict[str, Any]:
         """Final stage: Generate a report from actual workflow outcomes."""
         from sqlalchemy import select
+        from ..db.models import ApprovalDecision, VerificationResult
 
         incident, run = await self._get_incident_and_run(incident_id)
+
+        # Gather authoritative workflow evidence from Manager DB
+        diag_row = (
+            await self.session.scalars(
+                select(Diagnosis).where(Diagnosis.incident_id == incident_id).order_by(Diagnosis.created_at.desc())
+            )
+        ).first()
+        patch_row = (
+            await self.session.scalars(
+                select(PatchCandidate)
+                .where(PatchCandidate.incident_id == incident_id)
+                .order_by(PatchCandidate.created_at.desc())
+            )
+        ).first()
+        val_row = (
+            await self.session.scalars(
+                select(ValidationResult)
+                .where(ValidationResult.candidate_id == patch_row.id)
+                .order_by(ValidationResult.created_at.desc())
+            )
+        ).first() if patch_row else None
+        app_row = (
+            await self.session.scalars(
+                select(ApprovalDecision)
+                .where(ApprovalDecision.incident_id == incident_id)
+                .order_by(ApprovalDecision.decided_at.desc())
+            )
+        ).first()
+        ver_row = (
+            await self.session.scalars(
+                select(VerificationResult)
+                .where(VerificationResult.candidate_id == patch_row.id)
+                .order_by(VerificationResult.created_at.desc())
+            )
+        ).first() if patch_row else None
+
+        verification_artifact_exists = False
+        if ver_row and ver_row.evidence_artifact_id:
+            art_row = (
+                await self.session.scalars(
+                    select(Artifact).where(Artifact.id == ver_row.evidence_artifact_id)
+                )
+            ).first()
+            verification_artifact_exists = art_row is not None
+
+        existing_reports = (
+            await self.session.scalars(select(IncidentReport).where(IncidentReport.incident_id == incident_id))
+        ).all()
+        version = len(existing_reports) + 1
+
+        extra: dict[str, Any] = {
+            "outcome": outcome,
+            "report_version": version,
+            "verification_artifact_exists": verification_artifact_exists,
+        }
+        if diag_row is not None:
+            extra["diagnosis"] = {
+                "incident_id": incident_id,
+                "run_id": run.id,
+                "status": "available",
+                "hypothesis": getattr(diag_row, "root_cause_hypothesis", getattr(diag_row, "hypothesis", None)),
+                "affected_files": json.loads(getattr(diag_row, "affected_files_json", None) or "[]"),
+                "uncertainty": getattr(diag_row, "uncertainty", None),
+            }
+        if patch_row is not None:
+            extra["repair"] = {
+                "incident_id": incident_id,
+                "run_id": run.id,
+                "candidate_id": patch_row.id,
+                "patch_hash": patch_row.patch_hash,
+                "changed_files": json.loads(getattr(patch_row, "changed_files_json", None) or "[]"),
+            }
+        if val_row is not None:
+            extra["testing"] = {
+                "incident_id": incident_id,
+                "run_id": run.id,
+                "candidate_id": val_row.candidate_id,
+                "patch_hash": patch_row.patch_hash if patch_row else None,
+                "status": val_row.status,
+            }
+        if app_row is not None:
+            extra["approval"] = {
+                "decision": app_row.decision,
+                "decision_at": app_row.decided_at.isoformat(),
+                "candidate_id": app_row.candidate_id,
+                "patch_hash": app_row.patch_hash,
+                "base_revision": app_row.base_revision,
+                "comment": app_row.comment,
+                "diagnosis_approved": True if diag_row is not None else None,
+            }
+        if ver_row is not None:
+            extra["verification"] = {
+                "status": ver_row.status,
+                "evidence_reference": ver_row.evidence_artifact_id,
+                "incident_id": incident_id,
+                "run_id": run.id,
+                "candidate_id": ver_row.candidate_id,
+                "patch_hash": patch_row.patch_hash if patch_row else None,
+                "applied": ver_row.status == "passed",
+            }
 
         start = datetime.now(UTC)
         inp = AgentInput(
             incident_id=incident_id,
             run_id=run.id,
             repository_revision=incident.repository_revision,
-            extra={"outcome": outcome},
+            extra=extra,
         )
         output: AgentOutput = await self.registry.dispatch(AgentType.REPORTING, inp)
         duration_ms = int((datetime.now(UTC) - start).total_seconds() * 1000)
 
         data = output.data
-        summary = data.get("summary", f"Incident {incident_id} outcome: {outcome}")
-        limitations = data.get("limitations", ["STUB report ? limited evidence."])
-
-        # Count existing reports
-        existing_reports = (
-            await self.session.scalars(select(IncidentReport).where(IncidentReport.incident_id == incident_id))
-        ).all()
-        version = len(existing_reports) + 1
+        resolved_outcome = data.get("outcome", outcome)
+        summary = data.get("summary", f"Incident {incident_id} outcome: {resolved_outcome}")
+        limitations = data.get("limitations", ["Limited workflow evidence."])
+        artifact_content = data.get("markdown", summary)
 
         # Create report artifact
         report_artifact = Artifact(
             kind="report",
             storage_key=f"report_{incident_id}_v{version}",
             content_type="text/markdown",
-            content=summary,
+            content=artifact_content,
         )
         self.session.add(report_artifact)
         await self.session.flush()

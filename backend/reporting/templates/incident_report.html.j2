@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SENTINEL AI — Incident Report {{ report.incident_id }}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 2rem auto; max-width: 900px; padding: 0 1rem; color: #1f2937; line-height: 1.5; }
+    header { border-bottom: 2px solid #e5e7eb; padding-bottom: 1rem; margin-bottom: 1.5rem; }
+    h1 { margin: 0 0 0.5rem 0; font-size: 1.5rem; }
+    h2 { margin-top: 1.5rem; font-size: 1.15rem; border-bottom: 1px solid #f3f4f6; padding-bottom: 0.25rem; }
+    table { width: 100%; border-collapse: collapse; margin: 0.75rem 0; }
+    th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #e5e7eb; }
+    th { width: 220px; color: #4b5563; font-weight: 600; }
+    .muted { color: #6b7280; font-style: italic; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>SENTINEL AI — Incident Report</h1>
+    <table>
+      <tr><th>Incident ID</th><td><code>{{ report.incident_id }}</code></td></tr>
+      <tr><th>Workflow Run ID</th><td><code>{{ report.run_id or "Unavailable" }}</code></td></tr>
+      <tr><th>Report Version</th><td>v{{ report.report_version }}</td></tr>
+      <tr><th>Generated At (UTC)</th><td>{{ report.generated_at.isoformat() }}</td></tr>
+      <tr><th>Final Outcome</th><td><strong>{{ report.final_outcome.value }}</strong></td></tr>
+    </table>
+  </header>
+
+  <section>
+    <h2>Summary</h2>
+    <p>{{ report.summary }}</p>
+  </section>
+
+  <section>
+    <h2>Diagnosis</h2>
+    {% if report.diagnosis %}
+    <table>
+      <tr><th>Status</th><td>{{ report.diagnosis.status }}</td></tr>
+      <tr><th>Hypothesis</th><td>{{ report.diagnosis.hypothesis or "Unavailable" }}</td></tr>
+      <tr><th>Affected Files</th><td>{{ report.diagnosis.affected_files | join(", ") if report.diagnosis.affected_files else "None listed" }}</td></tr>
+      <tr><th>Uncertainty</th><td>{{ report.diagnosis.uncertainty or "Not specified" }}</td></tr>
+    </table>
+    {% else %}
+    <p class="muted">Diagnosis results were not supplied.</p>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Repair Candidate</h2>
+    {% if report.patch %}
+    <table>
+      <tr><th>Candidate ID</th><td><code>{{ report.patch.candidate_id }}</code></td></tr>
+      <tr><th>Patch Hash</th><td><code>{{ report.patch.patch_hash }}</code></td></tr>
+      <tr><th>Version</th><td>{{ report.patch.version }}</td></tr>
+      <tr><th>Changed Files</th><td>{{ report.patch.changed_files | join(", ") if report.patch.changed_files else "None listed" }}</td></tr>
+    </table>
+    {% else %}
+    <p class="muted">Repair candidate results were not supplied.</p>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Testing Results</h2>
+    {% if report.testing %}
+    <table>
+      <tr><th>Status</th><td>{{ report.testing.status.value }}</td></tr>
+      <tr><th>Checks Passed</th><td>{{ report.testing.checks_passed }}</td></tr>
+      <tr><th>Checks Failed</th><td>{{ report.testing.checks_failed }}</td></tr>
+    </table>
+    {% else %}
+    <p class="muted">Testing results were not supplied.</p>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Human Approval</h2>
+    {% if report.approval %}
+    <table>
+      <tr><th>Decision</th><td>{{ report.approval.decision }}</td></tr>
+      <tr><th>Decision At (UTC)</th><td>{{ report.approval.decision_at.isoformat() }}</td></tr>
+      <tr><th>Candidate ID</th><td><code>{{ report.approval.candidate_id }}</code></td></tr>
+      <tr><th>Comment</th><td>{{ report.approval.comment or "None" }}</td></tr>
+    </table>
+    {% else %}
+    <p class="muted">Human approval decision was not supplied.</p>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Post-Repair Verification</h2>
+    {% if report.verification %}
+    <table>
+      <tr><th>Status</th><td>{{ report.verification.status.value }}</td></tr>
+      <tr><th>Evidence Reference</th><td><code>{{ report.verification.evidence_reference or "Unavailable" }}</code></td></tr>
+    </table>
+    {% else %}
+    <p class="muted">Verification evidence was not supplied.</p>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Limitations &amp; Missing Evidence</h2>
+    {% if report.limitations %}
+    <ul>
+      {% for item in report.limitations %}
+      <li>{{ item }}</li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">None recorded.</p>
+    {% endif %}
+  </section>
+</body>
+</html>

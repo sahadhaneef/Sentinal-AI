@@ -3,10 +3,25 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
-from typing import Any, Generic, Literal, TypeVar
+from datetime import UTC, datetime
+from typing import Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
+
+
+def _serialize_utc_datetime(dt: datetime) -> str:
+    """Serialize naive (SQLite UTC) or aware datetimes as UTC ISO 8601 with Z."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    else:
+        dt = dt.astimezone(UTC)
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+UTCDatetime = Annotated[
+    datetime,
+    PlainSerializer(_serialize_utc_datetime, return_type=str, when_used="json"),
+]
 
 T = TypeVar("T")
 
@@ -85,8 +100,8 @@ class IncidentOut(BaseModel):
     current_stage: str
     repository_revision: str
     active_run_id: str | None
-    detected_at: datetime
-    resolved_at: datetime | None
+    detected_at: UTCDatetime
+    resolved_at: UTCDatetime | None
 
 
 class IncidentCreate(BaseModel):

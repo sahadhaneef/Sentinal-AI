@@ -305,12 +305,15 @@ class AgentRegistry:
         self._register_defaults()
 
     def _register_defaults(self) -> None:
+        from .monitoring_adapter import MonitoringAgentAdapter
+        from .reporting_adapter import ReportingAgentAdapter
+
         for agent in [
-            MonitoringAgentStub(),
+            MonitoringAgentAdapter(),
             DiagnosisAgentStub(),
             RepairAgentStub(),
             TestingAgentStub(),
-            ReportingAgentStub(),
+            ReportingAgentAdapter(),
         ]:
             self._agents[agent.agent_type] = agent
 

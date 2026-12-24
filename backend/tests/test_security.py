@@ -126,42 +126,54 @@ async def test_configured_operator_cannot_request_reviewer_role(client: AsyncCli
 
 
 async def test_development_request_does_not_get_automatic_reviewer(client: AsyncClient):
-    client.cookies.delete("sentinel_session")
-    me = await client.get("/api/v1/auth/me")
-    assert me.status_code == 401
-    for path, body in (
-        (
-            "/api/v1/incidents/inc_missing/diagnosis/review",
-            {
-                "diagnosis_id": "diag_missing",
-                "run_id": "run_missing",
-                "repository_revision": "abc123",
-                "diagnosis_sha256": "a" * 64,
-                "decision": "approve",
-            },
-        ),
-        (
-            "/api/v1/incidents/inc_missing/decision",
-            {
-                "candidate_id": "patch_missing",
-                "patch_hash": "sha256:" + "a" * 64,
-                "base_revision": "abc123",
-                "decision": "approve",
-            },
-        ),
-        (
-            "/api/v1/incidents/inc_missing/apply",
-            {
-                "candidate_id": "patch_missing",
-                "patch_hash": "sha256:" + "a" * 64,
-                "base_revision": "abc123",
-            },
-        ),
-    ):
-        response = await client.post(path, json=body)
-        assert response.status_code == 401
-    repair = await client.post("/api/v1/incidents/inc_missing/workflow/repair")
-    assert repair.status_code == 401
+    from httpx import ASGITransport
+    from app.main import app
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        cookies={"csrf_token": "test-csrf-token"},
+        headers={"X-CSRF-Token": "test-csrf-token"},
+    ) as unauth_client:
+        me = await unauth_client.get("/api/v1/auth/me")
+        assert me.status_code == 401
+        for path, body in (
+            (
+                "/api/v1/incidents/inc_missing/diagnosis/review",
+                {
+                    "diagnosis_id": "diag_missing",
+                    "run_id": "run_missing",
+                    "repository_revision": "abc123",
+                    "diagnosis_sha256": "a" * 64,
+                    "decision": "approve",
+                },
+            ),
+            (
+                "/api/v1/incidents/inc_missing/decision",
+                {
+                    "candidate_id": "patch_missing",
+                    "patch_hash": "sha256:" + "a" * 64,
+                    "base_revision": "abc123",
+                    "decision": "approve",
+                },
+            ),
+            (
+                "/api/v1/incidents/inc_missing/apply",
+                {
+                    "candidate_id": "patch_missing",
+                    "patch_hash": "sha256:" + "a" * 64,
+                    "base_revision": "abc123",
+                },
+            ),
+        ):
+            unauth_client.cookies.clear()
+            unauth_client.cookies.set("csrf_token", "test-csrf-token")
+            response = await unauth_client.post(path, json=body)
+            assert response.status_code == 401
+        unauth_client.cookies.clear()
+        unauth_client.cookies.set("csrf_token", "test-csrf-token")
+        repair = await unauth_client.post("/api/v1/incidents/inc_missing/workflow/repair")
+        assert repair.status_code == 401
 
 
 async def test_unauthenticated_caller_cannot_obtain_permissions_in_production(client: AsyncClient, monkeypatch):
