@@ -48,8 +48,14 @@ async def lifespan(app: FastAPI):
         if resumed:
             logger.info("Resumed interrupted workflows on startup", extra={"count": len(resumed), "items": resumed})
 
-    yield
-    logger.info("SENTINEL AI backend shutting down.")
+    from .services.log_collector import start_log_collector, stop_log_collector
+
+    start_log_collector()
+    try:
+        yield
+    finally:
+        await stop_log_collector()
+        logger.info("SENTINEL AI backend shutting down.")
 
 
 settings = get_settings()
